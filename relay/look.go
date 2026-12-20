@@ -411,9 +411,14 @@ func (s *Server) askSiteQUIC(ctx context.Context, addr, host string) (mimic.Site
 
 // handshakeSegments makes a session over a client's wire of segments as a TLS
 // handshake: the hello in two segments, sent again when no answer has come, and
-// the first segment of the server's answer is all it needs. It returns the
+// the prefix of the server's answer is all it needs. It returns the
 // session, upgraded, and how long it took from the first sending.
 func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration, error) {
+	return segmentHandshake(wc, cfg, nil, handshakeTimeout)
+}
+
+// segmentHandshake also opens a further TLS-shaped flow of an existing session.
+func segmentHandshake(wc wireConn, cfg Config, path *crypto.PathJoin, within time.Duration) (*crypto.Session, time.Duration, error) {
 	if cfg.LookName == "" {
 		return nil, 0, errors.New("relay: the look needs a server name to ask for (LookName)")
 	}
@@ -421,7 +426,7 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 	if err != nil {
 		return nil, 0, err
 	}
-	hs, hello, err := mimic.StartTLSSegments(tmpl, cfg.PSK, cfg.LookName)
+	hs, hello, err := mimic.StartTLSSegmentsWithLimit(tmpl, cfg.PSK, cfg.LookName, cfg.MaxWire, path)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -434,7 +439,7 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 		return nil
 	}
 	start := time.Now()
-	end := start.Add(handshakeTimeout)
+	end := start.Add(within)
 	if err := send(hello); err != nil {
 		return nil, 0, err
 	}
@@ -452,7 +457,7 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 				return nil, 0, err
 			}
 			if !time.Now().Before(end) {
-				return nil, 0, fmt.Errorf("relay: no answer to the handshake in %v: %w", handshakeTimeout, err)
+				return nil, 0, fmt.Errorf("relay: no answer to the handshake in %v: %w", within, err)
 			}
 			if err := send(hs.Hello()); err != nil { // not answered in time: the hello again
 				return nil, 0, err
@@ -478,6 +483,7 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 // startSegLook sets up the look on a server whose wire is segments.
 func (s *Server) startSegLook(ctx context.Context) {
 	s.segLook = mimic.NewSegAcceptor(s.keys.look, nil)
+	s.segLook.MaxSegment = s.cfg.linkConfig().MaxWire
 	s.segLook.Refuse = func(key int) bool { return s.keys.keys[key].refuse != "" }
 	go func() {
 		t := time.NewTicker(5 * time.Second)
@@ -504,6 +510,13 @@ func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr *net.UDPAddr)
 		s.keys.noteRefused(s.cfg, s.keys.keys[o.Key], addr) // a tripwire: logged, not answered
 	case mimic.SegAnswered:
 		key := s.keys.keys[o.Key]
+		if o.Path != nil {
+			// Like a QUIC path hello, this authenticates the flow's appearance.
+			// Its first session packet is what attaches the address to the path.
+			s.noteKey(from, o.Key)
+			_ = s.sendRaw(o.Out, addr)
+			return
+		}
 		if o.Session == nil {
 			// It authenticated and cannot be served: the answer says why.
 			if n, due := s.keys.failed.count(time.Now()); due {

@@ -65,17 +65,22 @@ const (
 // us, and sends ours.
 type rawSock struct {
 	h       uintptr
+	localIP netip.Addr
+	guard   windows.Handle
 	ports   portRange
 	recvCh  chan recvItem
 	closed  chan struct{}
 	closeMu sync.RWMutex // send holds RLock; the read loop holds Lock to close the handle
 	once    sync.Once
-	onPkt   func(src netip.AddrPort, dstIP [4]byte, raw []byte)
+	onPkt   func(src netip.AddrPort, dstIP netip.Addr, raw []byte)
 }
 
 // openRawSock diverts inbound IPv4 TCP to port, and from peer only when there
 // is one: the system's own connections keep everything else.
-func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4]byte, []byte)) (*rawSock, error) {
+func openRawSock(local netip.Addr, port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, netip.Addr, []byte)) (_ *rawSock, err error) {
+	if !local.Is4() || !peer.Addr().Is4() {
+		return nil, errors.New("faketcp: WinDivert supports IPv4 only")
+	}
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "386" {
 		return nil, fmt.Errorf("faketcp: WinDivert has no driver for Windows on %s", runtime.GOARCH)
 	}
@@ -85,7 +90,17 @@ func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4
 	if err := divert.Load(); err != nil {
 		return nil, fmt.Errorf("faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable: %w", err)
 	}
-	filter := fmt.Sprintf("inbound and ip and tcp.DstPort == %d", port)
+	guard, port, err := reserveTCP(local, port)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = windows.Closesocket(guard)
+			_ = windows.WSACleanup()
+		}
+	}()
+	filter := fmt.Sprintf("inbound and ip and ip.DstAddr == %s and tcp.DstPort == %d", local, port)
 	if peer.IsValid() {
 		filter += fmt.Sprintf(" and ip.SrcAddr == %s and tcp.SrcPort == %d", peer.Addr(), peer.Port())
 	}
@@ -103,7 +118,35 @@ func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4
 		}
 		return nil, fmt.Errorf("faketcp: WinDivertOpen: %w", err)
 	}
-	return &rawSock{h: h, ports: onePort(port), recvCh: make(chan recvItem, 256), closed: make(chan struct{}), onPkt: onPkt}, nil
+	return &rawSock{h: h, localIP: local, guard: guard, ports: onePort(port), recvCh: make(chan recvItem, 256), closed: make(chan struct{}), onPkt: onPkt}, nil
+}
+
+// Reserve without listening: WinDivert remains the only receiver of the flow.
+func reserveTCP(local netip.Addr, port uint16) (_ windows.Handle, _ uint16, err error) {
+	var data windows.WSAData
+	if err = windows.WSAStartup(0x202, &data); err != nil {
+		return 0, 0, err
+	}
+	fd, err := windows.WSASocket(windows.AF_INET, windows.SOCK_STREAM, windows.IPPROTO_TCP, nil, 0, windows.WSA_FLAG_NO_HANDLE_INHERIT)
+	defer func() {
+		if err != nil {
+			if fd != windows.InvalidHandle {
+				_ = windows.Closesocket(fd)
+			}
+			_ = windows.WSACleanup()
+		}
+	}()
+	if err != nil {
+		return 0, 0, err
+	}
+	if err = windows.Bind(fd, &windows.SockaddrInet4{Addr: local.As4(), Port: int(port)}); err != nil {
+		return 0, 0, fmt.Errorf("faketcp: reserve TCP port: %w", err)
+	}
+	bound, err := windows.Getsockname(fd)
+	if err != nil {
+		return 0, 0, err
+	}
+	return fd, uint16(bound.(*windows.SockaddrInet4).Port), nil
 }
 
 // readLoop hands each diverted segment to take. It owns the handle: however
@@ -113,6 +156,8 @@ func (s *rawSock) readLoop() {
 		s.close()
 		s.closeMu.Lock()
 		_, _, _ = procClose.Call(s.h)
+		_ = windows.Closesocket(s.guard)
+		_ = windows.WSACleanup()
 		s.closeMu.Unlock()
 	}()
 	buf := make([]byte, recvBufLen)
@@ -137,7 +182,7 @@ func (s *rawSock) readLoop() {
 
 // send puts a whole IPv4+TCP packet on the outbound path; the system routes it
 // by its destination.
-func (s *rawSock) send(pkt []byte, _ [4]byte) error {
+func (s *rawSock) send(pkt []byte, _ netip.Addr) error {
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 	select {
@@ -154,14 +199,19 @@ func (s *rawSock) send(pkt []byte, _ [4]byte) error {
 
 // close ends the wire and wakes the read loop, which closes the handle: shut
 // down, a handle fails the receive it is blocked in.
-func (s *rawSock) close() {
+func (s *rawSock) close() error {
 	s.once.Do(func() {
 		close(s.closed)
 		_, _, _ = procShutdown.Call(s.h, divertShutdownAll)
 	})
+	return nil
 }
 
 // ListenPorts is unsupported on Windows: serving fake TCP is left to Linux.
 func ListenPorts(first, last uint16, baseISN uint32) (WirePacketConn, error) {
+	return nil, ErrUnsupported
+}
+
+func ListenAddrPorts(local netip.Addr, first, last uint16, baseISN uint32) (WirePacketConn, error) {
 	return nil, ErrUnsupported
 }

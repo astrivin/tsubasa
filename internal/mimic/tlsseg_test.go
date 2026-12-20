@@ -13,6 +13,103 @@ import (
 
 var segClient = netip.MustParseAddrPort("198.51.100.30:41000")
 
+func TestTLSSegmentsFurtherPathKeepsItsSession(t *testing.T) {
+	psk := testPSK(1)
+	join := crypto.PathJoin{SID: 0x12345678, Path: 2}
+	cl, hello, err := StartTLSSegmentsWithLimit(tlsTemplate(t), psk, "www.example.org", TLSSegment, &join)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := NewSegAcceptor(NewServer([][]byte{psk}, DefaultShape), nil)
+	var offered SegOffered
+	for _, seg := range hello {
+		offered = acc.Offer(segClient, seg)
+	}
+	if offered.Verdict != SegAnswered || offered.Session != nil || offered.Path == nil || *offered.Path != join {
+		t.Fatalf("a path hello must name the existing session without adopting another: %+v", offered)
+	}
+	for _, seg := range offered.Out {
+		if sess, err := cl.Receive(seg); err != nil {
+			t.Fatal(err)
+		} else if sess != nil {
+			return
+		}
+	}
+	t.Fatal("the path's hello was not answered")
+}
+
+func TestTLSSegmentsFitTheIPv6MinimumMTU(t *testing.T) {
+	for _, mode := range []string{"ordered", "reversed", "lost head", "lost second"} {
+		t.Run(mode, func(t *testing.T) {
+			psk := testPSK(1)
+			cl, hello, err := StartTLSSegmentsWithLimit(tlsTemplate(t), psk, "www.example.org", MinTLSSegment, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			acc := NewSegAcceptor(NewServer([][]byte{psk}, DefaultShape), func() time.Time { return now })
+			var offered SegOffered
+			for i := len(hello) - 1; i >= 0; i-- {
+				offered = acc.Offer(segClient, hello[i])
+			}
+			if offered.Verdict != SegAnswered {
+				t.Fatalf("hello: %+v", offered)
+			}
+			for _, flight := range [][][]byte{hello, offered.Out} {
+				for _, seg := range flight {
+					for _, ipHeader := range []int{20, 40} {
+						if total := len(seg) + ipHeader + 20; total > 1280 {
+							t.Fatalf("handshake IP packet is %d bytes, exceeds MTU 1280", total)
+						}
+					}
+				}
+			}
+			if len(offered.Out) < 2 {
+				t.Fatal("expected a segmented answer")
+			}
+			var done bool
+			receive := func(seg []byte) {
+				if done {
+					return
+				}
+				sess, err := cl.Receive(seg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done = sess != nil
+			}
+			if mode == "reversed" {
+				for i := len(offered.Out) - 1; i >= 0; i-- {
+					receive(offered.Out[i])
+				}
+			} else {
+				for i, seg := range offered.Out {
+					if mode == "lost head" && i == 0 || mode == "lost second" && i == 1 {
+						continue
+					}
+					receive(seg)
+				}
+			}
+			if mode == "lost head" || mode == "lost second" {
+				if done {
+					t.Fatal("handshake completed without its reply's full prefix")
+				}
+				now = now.Add(time.Second)
+				repeated := acc.Offer(segClient, cl.Hello()[0])
+				if repeated.Verdict != SegRepeat || len(repeated.Out) == 0 {
+					t.Fatal("a lost answer was not retransmitted on the next hello")
+				}
+				for _, seg := range repeated.Out {
+					receive(seg)
+				}
+			}
+			if !done {
+				t.Fatal("the small-MTU handshake did not complete")
+			}
+		})
+	}
+}
+
 // Over a wire of segments a session opens as the TLS look's does: the hello in
 // two segments, in either order; an answer of the site's records cut into
 // segments, of which the client needs the first alone; then one data packet to

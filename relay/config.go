@@ -9,6 +9,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/fec"
 	"github.com/AFK-in-RL/tsubasa/internal/frame"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
@@ -40,8 +41,8 @@ func (c Config) Validate() error {
 	if c.Paths < 0 || c.Paths > crypto.MaxPaths {
 		return fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)
 	}
-	if c.Paths > 1 && c.Transport != "" && c.Transport != "udp" {
-		return fmt.Errorf("relay config: several paths need the UDP transport, not %q", c.Transport)
+	if err := validateStreamAllow(c.StreamAllow); err != nil {
+		return err
 	}
 	if c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" {
 		return fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)
@@ -113,6 +114,9 @@ func (f FECConfig) validate() error {
 
 func (c Config) validateLinkBudget() error {
 	cfg := c.linkConfig()
+	if cfg.lookSegments() && cfg.MaxWire < mimic.MinTLSSegment {
+		return fmt.Errorf("relay config: TLS over fake-TCP needs mtu >= %d", mimic.MinTLSSegment+fakeTCPWireOverhead)
+	}
 	maxWire := cfg.MaxWire
 	overhead := crypto.Overhead
 	if cfg.FEC.Enabled {

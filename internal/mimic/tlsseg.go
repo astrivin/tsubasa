@@ -33,8 +33,8 @@ import (
 // sizes its site sends, cut into segments likewise; the sealed reply is at the
 // front of the first of those records that begins in the first segment with room
 // for it, and runs to that record's end or the segment's, whichever comes first.
-// So a client needs the first segment of the answer and no other: the rest are
-// there to be seen, and a path that loses one loses nothing. The client then
+// So a client needs only the first 1400 bytes of the answer: one default segment
+// or two at a smaller MTU. The rest are there to be seen. The client then
 // sends a segment with a ChangeCipherSpec and a record of a Finished's size, and
 // every segment after, either way, is one application-data record holding one
 // data packet.
@@ -45,10 +45,13 @@ import (
 // under TCP headers there is no TCP to hand over. A segment that is not a hello
 // of ours gets no answer, as before.
 
-// TLSSegment is the most a segment of the hello or of its answer carries: what a
-// TCP sender puts in a segment on a path of 1440 bytes less the header's
-// timestamps.
+// TLSSegment is the default maximum payload of a handshake segment. A smaller
+// wire budget changes the cut into segments, while keeping the same TLS flight.
 const TLSSegment = 1400
+
+// MinTLSSegment fits the IPv6 minimum MTU, less its IP and TCP headers. At this
+// size the first two answer segments hold the same flight prefix as at 1400.
+const MinTLSSegment = 1220
 
 // SegClient is a client's side of one handshake over segments.
 type SegClient struct {
@@ -58,18 +61,31 @@ type SegClient struct {
 	x25519 []byte
 	hello  [][]byte // the hello's segments, the same whenever they are sent
 	suite  uint16   // the server's, once its answer has come
+	head   []byte   // first answer segment, when its reply runs into the next
+	tails  [][]byte // a few answer segments that arrived before the first
 }
 
 // StartTLSSegments makes a client's handshake for the password psk and returns
 // it with the hello's segments, which Hello gives again.
 func StartTLSSegments(tmpl *Template, psk []byte, serverName string) (*SegClient, [][]byte, error) {
-	hi, record, ch, x, err := buildTLSHello(tmpl, psk, serverName, true)
+	return StartTLSSegmentsWithLimit(tmpl, psk, serverName, TLSSegment, nil)
+}
+
+// StartTLSSegmentsWithLimit keeps handshake segments within the wire's payload
+// budget. path, when non-nil, names an existing session's further flow; the
+// session Receive returns is discarded, as with StartPathHandshake.
+func StartTLSSegmentsWithLimit(tmpl *Template, psk []byte, serverName string, limit int, path *crypto.PathJoin) (*SegClient, [][]byte, error) {
+	if limit < MinTLSSegment {
+		return nil, nil, fmt.Errorf("mimic: TLS segments need a payload budget of at least %d bytes", MinTLSSegment)
+	}
+	limit = min(limit, TLSSegment)
+	hi, record, ch, x, err := buildTLSHello(tmpl, psk, serverName, true, path)
 	if err != nil {
 		return nil, nil, err
 	}
 	c := &SegClient{psk: psk, hi: hi, ch: ch, x25519: x}
 	for len(record) > 0 {
-		n := min(len(record), TLSSegment)
+		n := min(len(record), limit)
 		c.hello = append(c.hello, record[:n])
 		record = record[n:]
 	}
@@ -80,11 +96,50 @@ func StartTLSSegments(tmpl *Template, psk []byte, serverName string) (*SegClient
 // come.
 func (c *SegClient) Hello() [][]byte { return slices.Clone(c.hello) }
 
-// Receive takes one segment from the server. It returns the session when the
-// segment is the first of an answer whose reply authenticates; nil and no error
-// for any other, which is ignored: a later segment of the answer, a stray, a
-// forgery. An error is an answer that authenticated and says no.
+// Receive takes one segment from the server. It returns the session once the
+// answer's prefix is complete and its reply authenticates; nil and no error
+// while waiting or for a stray. An error is an answer that authenticated and
+// says no.
 func (c *SegClient) Receive(seg []byte) (*crypto.Session, error) {
+	if len(seg) > TLSSegment {
+		return nil, nil
+	}
+	if len(seg) >= recHeaderLen+4 && seg[0] == recHandshake && seg[1] == 3 && seg[recHeaderLen] == 2 {
+		c.head = append(c.head[:0], seg...)
+		if sess, err := c.receive(seg); sess != nil || err != nil {
+			return sess, err
+		}
+		for _, tail := range c.tails {
+			if sess, err := c.receiveTail(tail); sess != nil || err != nil {
+				return sess, err
+			}
+		}
+		c.tails = nil
+		return nil, nil
+	}
+	if c.head != nil {
+		return c.receiveTail(seg)
+	}
+	if len(c.tails) < 8 {
+		c.tails = append(c.tails, append([]byte(nil), seg...))
+	}
+	return nil, nil
+}
+
+// The reply still occupies the first 1400 bytes of the flight; only its cut
+// into wire segments changes. Trying the bounded following segments also works
+// when they arrive before the head or a previous transmission lost one.
+func (c *SegClient) receiveTail(tail []byte) (*crypto.Session, error) {
+	if len(c.head) >= TLSSegment || len(c.head)+len(tail) < TLSSegment {
+		return nil, nil
+	}
+	prefix := make([]byte, 0, TLSSegment)
+	prefix = append(prefix, c.head...)
+	prefix = append(prefix, tail[:TLSSegment-len(c.head)]...)
+	return c.receive(prefix)
+}
+
+func (c *SegClient) receive(seg []byte) (*crypto.Session, error) {
 	typ, body, rest, ok := cutRecord(seg)
 	if !ok || typ != recHandshake {
 		return nil, nil
@@ -149,9 +204,12 @@ func cutRecord(b []byte) (typ byte, body, rest []byte, ok bool) {
 // buildTLSHello makes the hello record of a client's handshake over TCP, with
 // the handshake's keys in it and, if sealed, the sealed init in its placeholder
 // (a probe of a site sends random bytes there, as a browser does).
-func buildTLSHello(tmpl *Template, psk []byte, serverName string, sealed bool) (hi *crypto.HybridInitiator, record []byte, ch *ClientHello, x25519 []byte, err error) {
+func buildTLSHello(tmpl *Template, psk []byte, serverName string, sealed bool, path *crypto.PathJoin) (hi *crypto.HybridInitiator, record []byte, ch *ClientHello, x25519 []byte, err error) {
 	if hi, err = crypto.NewHybridInitiator(psk); err != nil {
 		return nil, nil, nil, nil, err
+	}
+	if path != nil {
+		hi.ForPath(*path)
 	}
 	init, err := hi.Init(echPayloadLens[mrand.IntN(len(echPayloadLens))] - echNonceLen)
 	if err != nil {
@@ -189,18 +247,21 @@ func buildTLSHello(tmpl *Template, psk []byte, serverName string, sealed bool) (
 // answerTLSSegments answers a hello record that holds a hybrid init under one of
 // the server's passwords: the answer's segments, the session and which password.
 // ErrNotOurs is any other record; ErrRefusedKey a hello under a refused password.
-func (s *Server) answerTLSSegments(record []byte, refuse func(key int) bool) (segments [][]byte, sess *crypto.Session, key int, err error) {
+func (s *Server) answerTLSSegments(record []byte, refuse func(key int) bool, limit int) (segments [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
+	if limit < MinTLSSegment || limit > TLSSegment {
+		return nil, nil, 0, nil, ErrNotOurs
+	}
 	typ, body, rest, ok := cutRecord(record)
 	if !ok || len(rest) != 0 || typ != recHandshake || len(body) < 4 || body[0] != 1 || 4+(int(body[1])<<16|int(body[2])<<8|int(body[3])) != len(body) {
-		return nil, nil, 0, ErrNotOurs
+		return nil, nil, 0, nil, ErrNotOurs
 	}
 	ch, _, err := ParseClientHello(body)
 	if err != nil {
-		return nil, nil, 0, ErrNotOurs
+		return nil, nil, 0, nil, ErrNotOurs
 	}
 	init, suite, ok := hybridInitOf(ch)
 	if !ok || len(ch.SessionID) != 32 {
-		return nil, nil, 0, ErrNotOurs
+		return nil, nil, 0, nil, ErrNotOurs
 	}
 	// The records after the ServerHello and the ChangeCipherSpec: the site's, if
 	// the reply fits the first segment in one of them, else one of a drawn size.
@@ -225,17 +286,17 @@ func (s *Server) answerTLSSegments(record []byte, refuse func(key int) bool) (se
 	if room == 0 {
 		room = min(sizes[0], TLSSegment-front-recHeaderLen)
 	}
-	reply, sess, key, err := s.resp.AcceptHybrid(init, -1, room-echNonceLen)
+	reply, sess, key, path, err := s.resp.AcceptHybridPath(init, -1, room-echNonceLen)
 	if reply == nil {
-		return nil, nil, 0, fmt.Errorf("%w: %v", ErrNotOurs, err)
+		return nil, nil, 0, nil, fmt.Errorf("%w: %v", ErrNotOurs, err)
 	}
 	if refuse != nil && refuse(key) {
-		return nil, nil, key, ErrRefusedKey
+		return nil, nil, key, nil, ErrRefusedKey
 	}
 	refusal := err
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	sh, err := BuildServerHello(ServerHelloFill{
 		Random:      random,
@@ -245,17 +306,17 @@ func (s *Server) answerTLSSegments(record []byte, refuse func(key int) bool) (se
 		KeyExchange: append(append([]byte(nil), reply.KEMCipher...), reply.X25519...),
 	})
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	stream := appendRecord(nil, recHandshake, 0x0303, sh)
 	if len(stream) != helloLen {
-		return nil, nil, 0, errors.New("mimic: the ServerHello record is not the length the answer was laid out for")
+		return nil, nil, 0, nil, errors.New("mimic: the ServerHello record is not the length the answer was laid out for")
 	}
 	stream = appendRecord(stream, recChangeCipherSpec, 0x0303, []byte{1})
 	for i, n := range sizes {
 		body := make([]byte, n)
 		if _, err := rand.Read(body); err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, nil, err
 		}
 		if i == at {
 			copy(body, reply.Nonce)
@@ -264,14 +325,17 @@ func (s *Server) answerTLSSegments(record []byte, refuse func(key int) bool) (se
 		stream = appendRecord(stream, recApplicationData, 0x0303, body)
 	}
 	for len(stream) > 0 {
-		n := min(len(stream), TLSSegment)
+		n := min(len(stream), limit)
 		segments = append(segments, stream[:n])
 		stream = stream[n:]
 	}
 	if refusal != nil {
-		return segments, nil, key, refusal
+		return segments, nil, key, nil, refusal
 	}
-	return segments, sess, key, nil
+	if path != nil {
+		sess = nil
+	}
+	return segments, sess, key, path, nil
 }
 
 // SegVerdict is what became of a segment offered to a SegAcceptor.
@@ -289,6 +353,7 @@ type SegOffered struct {
 	Verdict SegVerdict
 	Out     [][]byte
 	Session *crypto.Session
+	Path    *crypto.PathJoin // a further flow of an existing session; Session is nil
 	Key     int
 	Err     error // the refusal an answer carries, for a log
 }
@@ -298,9 +363,10 @@ type SegOffered struct {
 // segment of the right length comes with it, before or after. It is safe for
 // concurrent use.
 type SegAcceptor struct {
-	srv    *Server
-	now    func() time.Time
-	Refuse func(key int) bool // as an Acceptor's
+	srv        *Server
+	now        func() time.Time
+	Refuse     func(key int) bool // as an Acceptor's
+	MaxSegment int                // payload budget; 0 uses TLSSegment
 
 	mu      sync.Mutex
 	flights map[netip.AddrPort]*segFlight
@@ -385,7 +451,11 @@ func (a *SegAcceptor) Offer(from netip.AddrPort, seg []byte) SegOffered {
 	if record == nil {
 		return SegOffered{Verdict: SegWait}
 	}
-	segments, sess, key, err := a.srv.answerTLSSegments(record, a.Refuse)
+	limit := min(len(f.head), TLSSegment)
+	if a.MaxSegment > 0 {
+		limit = min(limit, a.MaxSegment)
+	}
+	segments, sess, key, path, err := a.srv.answerTLSSegments(record, a.Refuse, limit)
 	f.head, f.others = nil, nil
 	switch {
 	case errors.Is(err, ErrRefusedKey):
@@ -396,7 +466,7 @@ func (a *SegAcceptor) Offer(from netip.AddrPort, seg []byte) SegOffered {
 		return SegOffered{Verdict: SegWait, Err: err}
 	}
 	f.answer, f.hello, f.sentAt = segments, record, now
-	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Key: key, Err: err}
+	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Path: path, Key: key, Err: err}
 }
 
 // isHelloHead reports whether a segment begins as a hello's record does.

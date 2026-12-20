@@ -317,17 +317,18 @@ func (s *Server) serveUDP(ctx context.Context, str *rstream.Stream, target strin
 }
 
 // dialTarget connects where a stream asks to go, resolving names here at the
-// server. It will not connect to the server's own loopback, link-local or
-// unspecified addresses: a stream is someone else's request, and those are the
-// server's private business. Nor, unless clients are to reach each other, to
-// an inner address a client holds.
+// server. Local destinations are refused unless an exact TCP endpoint is in
+// StreamAllow. UDP keeps the default restrictions. Nor, unless clients are to
+// reach each other, may a stream connect to an inner address a client holds.
 func (s *Server) dialTarget(network string) func(context.Context, string) (net.Conn, error) {
 	if dial := s.cfg.Dial; dial != nil {
 		return func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, network, addr) }
 	}
 	d := net.Dialer{Timeout: streamDialTimeout, Control: func(n, address string, c syscall.RawConn) error {
-		if err := refuseLocalTarget(n, address, c); err != nil {
-			return err
+		if !s.allowedStreamTarget(n, address) {
+			if err := refuseLocalTarget(n, address, c); err != nil {
+				return err
+			}
 		}
 		if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
 			return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", ap.Addr())

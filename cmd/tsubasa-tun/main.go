@@ -68,11 +68,11 @@ func main() {
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
 	obfsOn := flag.Bool("obfs", false, "wrap the wire in PSK-keyed obfuscation (set on both ends)")
-	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. UDP transport only; the handshake's datagrams are 1250 bytes, so the path must carry those")
-	lookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server's -look-site is")
+	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. over UDP its handshake datagrams are 1250 bytes. Over fake-TCP, tls (or quic) uses a TLS-shaped handshake with SNI and needs -mtu at least 1232")
+	lookName := flag.String("look-name", "", "client: "+"with -look quic or tls: the server name the handshake asks for, the name of the site the server's -look-site is")
 	lookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger's connection, its SYN not a client's, is carried. Empty: such flights get no answer, and a stranger's SYN none")
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)")
-	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
+	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP or fake-TCP; fake-TCP keeps fixed candidate flows and carries traffic on the measured best one")
 	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver holds the datagrams behind a missing one before giving the gap up (0 = the default, 40ms)")
 	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto (client) starts on UDP and switches to faketcp when UDP looks scrubbed — the server should then be listening faketcp too. faketcp is incompatible with -tcp-listen.")
@@ -83,6 +83,7 @@ func main() {
 	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
 	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
 	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
+	streamAllow := flag.String("stream-allow", "", "server: additional TCP stream targets to allow, as comma-separated literal IP:port endpoints (e.g. 127.0.0.1:8080); needs -streams. Other local addresses and UDP remain restricted")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
@@ -174,6 +175,12 @@ func main() {
 		cfg.LookName = *lookName
 	} else {
 		cfg.Streams = *streams
+		if cfg.StreamAllow, err = relay.ParseStreamAllow(*streamAllow); err != nil {
+			log.Fatalf("tsubasa-tun: %v", err)
+		}
+		if len(cfg.StreamAllow) > 0 && !cfg.Streams {
+			log.Fatal("tsubasa-tun: -stream-allow needs -streams")
+		}
 		cfg.ClientToClient = *clientToClient
 		cfg.NoTailRepair = !*tailRepair
 		cfg.LookTarget = *lookSite

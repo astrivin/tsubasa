@@ -1,113 +1,179 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build linux
+
 package faketcp
 
 import (
 	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 )
-
-const rstDropComment = "tsubasa-faketcp-rst-drop"
 
 var iptablesExec = func(args ...string) ([]byte, error) {
 	return exec.Command("iptables", args...).CombinedOutput()
+}
+
+var ip6tablesExec = func(args ...string) ([]byte, error) {
+	return exec.Command("ip6tables", args...).CombinedOutput()
 }
 
 var nftExec = func(args ...string) ([]byte, error) {
 	return exec.Command("nft", args...).CombinedOutput()
 }
 
-// portRange is the ports a wire takes: one, or a range of them.
-type portRange struct{ first, last uint16 }
-
-func onePort(p uint16) portRange { return portRange{p, p} }
-
-func (r portRange) has(p uint16) bool { return p >= r.first && p <= r.last }
-
-// spelt is the range as a rule says it, with sep between first and last.
-func (r portRange) spelt(sep string) string {
-	if r.first == r.last {
-		return strconv.Itoa(int(r.first))
-	}
-	return strconv.Itoa(int(r.first)) + sep + strconv.Itoa(int(r.last))
+// A client rule follows its server, regardless of the local address or port.
+// A listener rule covers its bound address and port range.
+type rstScope struct {
+	local  netip.Addr
+	ports  portRange
+	remote netip.AddrPort
 }
 
-func iptablesRSTArgs(op string, port portRange) []string {
-	return []string{
-		"-w", op, "OUTPUT",
-		"-p", "tcp",
-		"--sport", port.spelt(":"),
-		"--tcp-flags", "RST", "RST",
-		"-m", "comment", "--comment", rstDropComment,
-		"-j", "DROP",
+func (s rstScope) addr() netip.Addr {
+	if s.remote.IsValid() {
+		return s.remote.Addr()
 	}
+	return s.local
 }
 
-// addRSTDrop installs an iptables OUTPUT rule dropping the kernel's RSTs for our
-// fake port, so the unsolicited-TCP RST does not tear the fake flow down. The rule
-// is tagged with our comment and every -C/-D check includes that tag, so cleanup
-// never removes an administrator's pre-existing untagged RST rule for the same
-// port. Returns true only when this process inserted the tagged rule and should
-// remove it on Close; a pre-existing tagged rule may belong to another live
-// tsubasa process, so we leave it alone.
-func addRSTDrop(port portRange) (bool, error) {
-	err := iptablesRST("-C", port)
-	if err == nil {
-		return false, nil
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return addRSTDropNft(port)
-	}
-	if err := iptablesRST("-I", port); err != nil {
-		return false, err
-	}
-	return true, nil
+var rstRules struct {
+	sync.Mutex
+	byScope map[rstScope]*rstRule
 }
 
-func delRSTDrop(port portRange) error {
-	err := iptablesRST("-D", port)
-	if errors.Is(err, exec.ErrNotFound) {
-		_, err = nftExec("delete", "table", "inet", nftRSTTable(port))
-	}
-	return err
+type rstRule struct {
+	refs   int
+	remove func() error
 }
 
-// nftRSTTable is the nft table the rule for a port, or a range, is in, on a
-// host without the iptables command (a current Debian installs only nft): a
-// table of its own for each wire, so that taking it away takes nothing else,
-// and its name is what the comment is to the iptables rule.
-func nftRSTTable(port portRange) string { return "tsubasa_faketcp_" + port.spelt("_") }
+type rstHold struct {
+	once  sync.Once
+	scope rstScope
+	err   error
+}
 
-// addRSTDropNft is addRSTDrop with nft. A table already there is another
-// process's of ours, and is left alone as a tagged iptables rule is.
-func addRSTDropNft(port portRange) (bool, error) {
-	t := nftRSTTable(port)
-	if _, err := nftExec("list", "table", "inet", t); err == nil {
-		return false, nil
-	} else if errors.Is(err, exec.ErrNotFound) {
-		return false, errors.New("faketcp: the kernel's RSTs for the port have to be dropped, and this host has neither iptables nor nft")
+// HoldClientFirewall keeps a server's RST rule across reconnects. Individual
+// connections share it; the application releases its hold when it stops.
+func HoldClientFirewall(server netip.AddrPort) (io.Closer, error) {
+	if !server.IsValid() || server.Port() == 0 {
+		return nil, errors.New("faketcp: a server IP and nonzero port are required")
 	}
-	for _, a := range [][]string{
-		{"add", "table", "inet", t},
-		{"add", "chain", "inet", t, "out", "{ type filter hook output priority 0 ; }"},
-		{"add", "rule", "inet", t, "out", "tcp", "sport", port.spelt("-"), "tcp", "flags", "&", "rst", "==", "rst", "drop"},
-	} {
-		if out, err := nftExec(a...); err != nil {
-			_, _ = nftExec("delete", "table", "inet", t)
-			return false, fmt.Errorf("faketcp: nft %s (need CAP_NET_ADMIN/root): %v: %s", strings.Join(a, " "), err, strings.TrimSpace(string(out)))
+	server = netip.AddrPortFrom(server.Addr().Unmap(), server.Port())
+	return holdRSTDrop(rstScope{remote: server})
+}
+
+func holdRSTDrop(scope rstScope) (io.Closer, error) {
+	rstRules.Lock()
+	defer rstRules.Unlock()
+	if r := rstRules.byScope[scope]; r != nil {
+		r.refs++
+		return &rstHold{scope: scope}, nil
+	}
+	remove, err := addRSTDrop(scope)
+	if err != nil {
+		return nil, err
+	}
+	if rstRules.byScope == nil {
+		rstRules.byScope = make(map[rstScope]*rstRule)
+	}
+	rstRules.byScope[scope] = &rstRule{refs: 1, remove: remove}
+	return &rstHold{scope: scope}, nil
+}
+
+func (h *rstHold) Close() error {
+	h.once.Do(func() {
+		rstRules.Lock()
+		defer rstRules.Unlock()
+		r := rstRules.byScope[h.scope]
+		r.refs--
+		if r.refs == 0 {
+			h.err = r.remove()
+			delete(rstRules.byScope, h.scope)
 		}
-	}
-	return true, nil
+	})
+	return h.err
 }
 
-func iptablesRST(op string, port portRange) error {
-	// -w takes the xtables lock so we don't race other iptables users.
-	out, err := iptablesExec(iptablesRSTArgs(op, port)...)
-	if err != nil && op == "-I" {
-		return fmt.Errorf("faketcp: iptables RST-drop (need CAP_NET_ADMIN/root): %v: %s", err, out)
+func iptablesRSTArgs(op string, scope rstScope, tag string) []string {
+	args := []string{"-w", "5", "-t", "raw", op, "OUTPUT"}
+	if op == "-I" {
+		args = append(args, "1")
 	}
-	return err // surface -C miss (rule absent) and -D failures to the caller
+	args = append(args, "-p", "tcp")
+	if scope.remote.IsValid() {
+		args = append(args, "-d", scope.remote.Addr().String(), "--dport", strconv.Itoa(int(scope.remote.Port())))
+	} else {
+		if !scope.local.IsUnspecified() {
+			args = append(args, "-s", scope.local.String())
+		}
+		args = append(args, "--sport", scope.ports.spelt(":"))
+	}
+	return append(args, "--tcp-flags", "RST", "RST", "-m", "comment", "--comment", tag, "-j", "DROP")
+}
+
+// Each rule has a private tag (or nft table). Another process can neither borrow
+// the only copy nor have its rule removed when this process closes a connection.
+func addRSTDrop(scope rstScope) (func() error, error) {
+	tag := "tsubasa_faketcp_" + strconv.Itoa(os.Getpid()) + "_" + strconv.FormatUint(rand.Uint64(), 16)
+	run, name := iptablesExec, "iptables"
+	if scope.addr().Is6() {
+		run, name = ip6tablesExec, "ip6tables"
+	}
+	out, err := run(iptablesRSTArgs("-I", scope, tag)...)
+	if errors.Is(err, exec.ErrNotFound) {
+		return addRSTDropNft(scope, tag)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("faketcp: %s raw RST-drop (need CAP_NET_ADMIN/root): %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return func() error {
+		out, err := run(iptablesRSTArgs("-D", scope, tag)...)
+		if err != nil {
+			return fmt.Errorf("faketcp: remove %s RST-drop: %w: %s", name, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}, nil
+}
+
+func addRSTDropNft(scope rstScope, table string) (func() error, error) {
+	run := func(args ...string) error {
+		out, err := nftExec(args...)
+		if err != nil {
+			return fmt.Errorf("faketcp: nft %s (need CAP_NET_ADMIN/root): %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if err := run("create", "table", "inet", table); err != nil {
+		return nil, err
+	}
+	remove := func() error { return run("delete", "table", "inet", table) }
+	if err := run("add", "chain", "inet", table, "out", "{ type filter hook output priority -300; policy accept; }"); err != nil {
+		return nil, errors.Join(err, remove())
+	}
+	family, proto := "ip", "ipv4"
+	if scope.addr().Is6() {
+		family, proto = "ip6", "ipv6"
+	}
+	args := []string{"add", "rule", "inet", table, "out", "meta", "nfproto", proto}
+	if scope.remote.IsValid() {
+		args = append(args, family, "daddr", scope.remote.Addr().String(), "tcp", "dport", strconv.Itoa(int(scope.remote.Port())))
+	} else {
+		if !scope.local.IsUnspecified() {
+			args = append(args, family, "saddr", scope.local.String())
+		}
+		args = append(args, "tcp", "sport", scope.ports.spelt("-"))
+	}
+	args = append(args, "tcp", "flags", "&", "rst", "==", "rst", "drop")
+	if err := run(args...); err != nil {
+		return nil, errors.Join(err, remove())
+	}
+	return remove, nil
 }

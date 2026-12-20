@@ -9,6 +9,9 @@
 
 # tsubasa
 
+This fork's FakeTCP, IPv6 transport, manual builds and TCP forwarding are documented
+in the [deployment guide (中文)](docs/faketcp-guide.zh-CN.md).
+
 **A UDP tunnel for bad network paths.** tsubasa carries traffic between two
 machines you run, across links that lose packets, reorder them, drop packets
 of certain sizes, or block UDP altogether, and keeps it moving where an

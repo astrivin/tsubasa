@@ -4,6 +4,7 @@ package faketcp
 
 import (
 	"crypto/rand"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -78,10 +79,14 @@ func parseOffer(opts []byte) offer {
 // Windows orders them; the listener's as Linux does, with what the dialer
 // asked for and no more.
 func (e *Endpoint) synOptions() []byte {
-	if !e.isServer {
-		return []byte{2, 4, mss >> 8, mss & 0xFF, 1, 3, 3, dialerScale, 1, 1, 4, 2}
+	size := mss
+	if e.localIP.Is6() {
+		size -= ipv6HdrLen - ipv4HdrLen
 	}
-	o := []byte{2, 4, mss >> 8, mss & 0xFF}
+	if !e.isServer {
+		return []byte{2, 4, byte(size >> 8), byte(size & 0xFF), 1, 3, 3, dialerScale, 1, 1, 4, 2}
+	}
+	o := []byte{2, 4, byte(size >> 8), byte(size & 0xFF)}
 	if e.peer.sack {
 		o = append(o, 1, 1, 4, 2)
 	}
@@ -173,7 +178,7 @@ type LinuxLook struct {
 }
 
 type flowKey struct {
-	peer       [4]byte
+	peer       netip.Addr
 	local, far uint16
 }
 

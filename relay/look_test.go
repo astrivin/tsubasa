@@ -5,6 +5,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"io"
 	"log"
 	mrand "math/rand/v2"
 	"net"
@@ -1013,10 +1014,12 @@ func TestQUICLookFurtherPathsOpenWithAHandshake(t *testing.T) {
 func overUDP(t *testing.T) {
 	t.Helper()
 	old := dialFakeTCPWire
+	oldFirewall := holdFakeTCPFirewall
+	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) { return io.NopCloser(strings.NewReader("")), nil }
 	dialFakeTCPWire = func(server *net.UDPAddr, _ time.Duration, _ uint32) (wireConn, error) {
 		return net.DialUDP("udp", nil, server)
 	}
-	t.Cleanup(func() { dialFakeTCPWire = old })
+	t.Cleanup(func() { dialFakeTCPWire, holdFakeTCPFirewall = old, oldFirewall })
 }
 
 // record reports whether a segment is one TLS record of the given type and no

@@ -7,13 +7,18 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/faketcp"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/internal/sitestack"
+	"github.com/AFK-in-RL/tsubasa/link"
 )
 
 // This file plugs the fake-TCP wire (internal/faketcp) into the relay's UDP-style
@@ -22,14 +27,32 @@ import (
 // Config.Transport == "faketcp"; everything above (FEC, window shaping, the
 // resequencer) is unchanged — fake-TCP only changes how a datagram reaches the wire.
 
-// fakeTCPWireOverhead is how many more bytes fake-TCP's IP+TCP framing (40) costs
-// over IP+UDP (28). The client trims MaxWire by this so a fake-TCP datagram stays
-// within the same path MTU a UDP datagram would.
+// fakeTCPWireOverhead is TCP's extra framing over UDP: 20 - 8 bytes for either
+// IP family. Trimming MaxWire by this keeps the same path MTU budget.
 const fakeTCPWireOverhead = 12
 
 func (c Config) linkConfig() Config {
 	if c.Transport == "faketcp" {
 		c.MaxWire -= fakeTCPWireOverhead
+		c = c.trimWindow(fakeTCPWireOverhead)
+	}
+	return c
+}
+
+// A configured window is entered as IPv4 IP-total lengths. Convert it for the
+// actual outer headers once; calibrated windows are already payload lengths.
+func (c Config) trimWindow(overhead int) Config {
+	if c.Win.Hi > 0 && c.Win.Hi >= c.Win.Lo {
+		c.Win.Lo = max(0, c.Win.Lo-overhead)
+		c.Win.Hi = max(0, c.Win.Hi-overhead)
+	}
+	return c
+}
+
+func (c Config) linkConfigFor(peer *net.UDPAddr) Config {
+	c = c.linkConfig()
+	if c.Transport == "faketcp" && peer.IP.To4() == nil {
+		c = c.trimWindow(20) // IPv6's fixed header is 20 bytes longer
 	}
 	return c
 }
@@ -57,25 +80,54 @@ func randU32() uint32 {
 	}
 	return binary.BigEndian.Uint32(b[:])
 }
-
-// ephemeralPort picks a high source port for the client's fake-TCP flow.
-func ephemeralPort() uint16 { return 0x8000 | uint16(randU32()&0x7fff) }
-
 func toAddrPort(a *net.UDPAddr) netip.AddrPort {
-	ip, _ := netip.AddrFromSlice(a.IP)
-	return netip.AddrPortFrom(ip.Unmap(), uint16(a.Port))
+	return unmapped(a.AddrPort())
 }
 
 func toUDPAddr(ap netip.AddrPort) *net.UDPAddr {
-	return &net.UDPAddr{IP: ap.Addr().AsSlice(), Port: int(ap.Port())}
+	return net.UDPAddrFromAddrPort(ap)
 }
 
 // dialFakeTCPWire is dialFakeTCP: a variable, so that a test can give a wire of
 // its own where raw sockets are not to be had.
 var dialFakeTCPWire = dialFakeTCP
 
-// dialFakeTCP brings up a client fake-TCP wire to server from the source IP of
-// the route to it and a random source port; isn is from Config.synISN.
+var holdFakeTCPFirewall = faketcp.HoldClientFirewall
+
+// holdFakeTCPFirewall keeps the destination's rule while this client lives, so
+// closing one path or reconnecting never removes another flow's RST protection.
+func (c *Client) holdFakeTCPFirewall(server *net.UDPAddr) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	addr := toAddrPort(server)
+	if c.firewall[addr] != nil {
+		return nil
+	}
+	rule, err := holdFakeTCPFirewall(addr)
+	if err != nil {
+		return err
+	}
+	if c.firewall == nil {
+		c.firewall = make(map[netip.AddrPort]io.Closer)
+	}
+	c.firewall[addr] = rule
+	return nil
+}
+
+func (c *Client) closeFakeTCPFirewall() {
+	c.mu.Lock()
+	rules := c.firewall
+	c.firewall = nil
+	c.mu.Unlock()
+	for _, rule := range rules {
+		if err := rule.Close(); err != nil {
+			c.cfg.notef("faketcp: remove firewall rule: %v", err)
+		}
+	}
+}
+
+// dialFakeTCP brings up a client fake-TCP wire from the route's source IP and a
+// source port reserved by the kernel; isn is from Config.synISN.
 func dialFakeTCP(server *net.UDPAddr, timeout time.Duration, isn uint32) (wireConn, error) {
 	probe, err := net.Dial("udp", server.String()) // no packet sent; just resolves the source IP
 	if err != nil {
@@ -87,13 +139,57 @@ func dialFakeTCP(server *net.UDPAddr, timeout time.Duration, isn uint32) (wireCo
 	if !ok {
 		return nil, fmt.Errorf("faketcp: bad local ip %v", local.IP)
 	}
-	return faketcp.Dial(lip.Unmap(), ephemeralPort(), toAddrPort(server), isn, timeout)
+	return faketcp.Dial(lip.Unmap(), 0, toAddrPort(server), isn, timeout)
+}
+
+// dialFakeTCPPaths opens a fixed set of candidate flows in parallel. Each keeps
+// its own TCP state (and TLS hello under a look), while the existing link probes
+// them and carries traffic on one measured best path. A failed candidate does
+// not tear down the established session.
+func dialFakeTCPPaths(first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator, l *link.Link) wireConn {
+	n := cfg.paths()
+	wires, errs := make([]wireConn, n-1), make([]error, n-1)
+	var wg sync.WaitGroup
+	for i := range wires {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			w, err := dialFakeTCPWire(addr, 5*time.Second, cfg.synISN(time.Now()))
+			if err == nil && cfg.lookSegments() {
+				_, _, err = segmentHandshake(w, cfg, &crypto.PathJoin{SID: l.ID(), Path: uint8(i + 1)}, 2*l.HandshakeRTT()+lookResend)
+			}
+			if err != nil {
+				if w != nil {
+					_ = w.Close()
+				}
+				errs[i] = err
+				return
+			}
+			_ = w.SetReadDeadline(time.Time{})
+			wires[i] = wrapWire(w, cfg, obf)
+		}(i)
+	}
+	wg.Wait()
+	mw := newMultiWire(first, nil)
+	l.OpenPaths(n)
+	l.Carry(1)
+	for i, w := range wires {
+		path := uint8(i + 1)
+		if w == nil {
+			l.ClosePath(path)
+			cfg.logf("session %d: fake-TCP path %d unavailable: %v", l.ID(), path, errs[i])
+			continue
+		}
+		mw.set(path, w)
+	}
+	return mw
 }
 
 // faketcpServerConn adapts a faketcp.WirePacketConn (netip.AddrPort-addressed) to
 // the packetWire the Server uses (*net.UDPAddr-addressed).
 type faketcpServerConn struct {
 	l           faketcp.WirePacketConn
+	localIP     netip.Addr
 	first, last int // the ports it listens on
 }
 
@@ -119,8 +215,10 @@ func (f *faketcpServerConn) WriteToUDP(b []byte, a *net.UDPAddr) (int, error) {
 }
 
 func (f *faketcpServerConn) SetReadDeadline(t time.Time) error { return f.l.SetReadDeadline(t) }
-func (f *faketcpServerConn) LocalAddr() net.Addr               { return &net.UDPAddr{Port: f.first} }
-func (f *faketcpServerConn) Close() error                      { return f.l.Close() }
+func (f *faketcpServerConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: f.localIP.AsSlice(), Port: f.first}
+}
+func (f *faketcpServerConn) Close() error { return f.l.Close() }
 
 // toSite hands a stranger's fake-TCP packets, under a look, to a stack made at
 // the first of them that answers as the site would and carries the flow there
@@ -159,7 +257,7 @@ func (s *Server) closeSite() {
 	}
 }
 
-// sendRaw puts a whole IPv4 packet on the listener's wire.
+// sendRaw puts a whole IP packet on the listener's wire.
 func (f *faketcpServerConn) sendRaw(pkt []byte) error {
 	if a, ok := f.l.(admitter); ok {
 		return a.SendRaw(pkt)
@@ -200,20 +298,17 @@ func ListenFakeTCP(addr string) (packetWire, error) {
 	if !ranged {
 		first, last = int(ap.Port()), int(ap.Port())
 	}
-	l, err := faketcp.ListenPorts(uint16(first), uint16(last), randU32())
+	l, err := faketcp.ListenAddrPorts(ap.Addr(), uint16(first), uint16(last), randU32())
 	if err != nil {
 		return nil, err
 	}
-	return &faketcpServerConn{l: l, first: first, last: last}, nil
+	return &faketcpServerConn{l: l, localIP: ap.Addr(), first: first, last: last}, nil
 }
 
 func parseFakeTCPListenAddr(addr string) (netip.AddrPort, error) {
 	ap, err := netip.ParseAddrPort(normalizeListen(addr))
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("faketcp: listen addr %q: %w", addr, err)
-	}
-	if !ap.Addr().Is4() {
-		return netip.AddrPort{}, fmt.Errorf("faketcp: listen addr %q: IPv4 only", addr)
 	}
 	if ap.Port() == 0 {
 		return netip.AddrPort{}, fmt.Errorf("faketcp: listen addr %q: port 0 is not supported", addr)

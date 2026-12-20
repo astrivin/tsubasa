@@ -1,0 +1,69 @@
+name: Build
+
+on:
+  # Register the workflow on the feature branch without changing main.
+  # Later builds can be dispatched with the CLI and --ref.
+  push:
+    branches: [feat/faketcp-android-forward]
+    paths: [.github/workflows/build.yml]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target platform (all builds every listed target)
+        type: choice
+        default: linux-amd64
+        options:
+          - linux-amd64
+          - linux-arm64
+          - windows-amd64
+          - darwin-amd64
+          - darwin-arm64
+          - freebsd-amd64
+          - freebsd-arm64
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - id: targets
+        env:
+          PLATFORM: ${{ inputs.platform || 'linux-amd64' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          targets = ["linux-amd64", "linux-arm64", "windows-amd64", "darwin-amd64", "darwin-arm64", "freebsd-amd64", "freebsd-arm64"]
+          selected = os.environ["PLATFORM"]
+          if selected != "all":
+              if selected not in targets:
+                  raise SystemExit("unsupported platform")
+              targets = [selected]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("matrix=" + json.dumps({"platform": targets}) + "\n")
+          PY
+
+  build:
+    needs: targets
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: bash deploy/build-release.sh "build-${GITHUB_SHA:0:12}" "${PLATFORM/-//}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsubasa-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error

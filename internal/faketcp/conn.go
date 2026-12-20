@@ -2,7 +2,10 @@
 
 package faketcp
 
-import "sync"
+import (
+	"net/netip"
+	"sync"
+)
 
 type state int
 
@@ -20,7 +23,7 @@ const (
 // send/recv and, for a server, demultiplexes peers and owns one Endpoint each.
 // It is goroutine-safe (the relay's send and receive run on different goroutines).
 type Endpoint struct {
-	localIP, remoteIP     [4]byte
+	localIP, remoteIP     netip.Addr
 	localPort, remotePort uint16
 	isServer              bool
 
@@ -42,6 +45,10 @@ type Endpoint struct {
 // caller supplies a random one; tests pass a fixed value). isServer=false is the
 // dialer (sends SYN); true is the responder (created when a SYN arrives).
 func NewEndpoint(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort uint16, isn uint32, isServer bool) *Endpoint {
+	return newEndpoint(netip.AddrFrom4(localIP), localPort, netip.AddrFrom4(remoteIP), remotePort, isn, isServer)
+}
+
+func newEndpoint(localIP netip.Addr, localPort uint16, remoteIP netip.Addr, remotePort uint16, isn uint32, isServer bool) *Endpoint {
 	e := &Endpoint{
 		localIP: localIP, localPort: localPort, remoteIP: remoteIP, remotePort: remotePort,
 		isServer: isServer, synSeq: isn, sndSeq: isn,
@@ -102,7 +109,7 @@ func (e *Endpoint) Seal(data []byte) []byte {
 	return pkt
 }
 
-// OnPacket processes one received IPv4/TCP packet (already filtered to this peer
+// OnPacket processes one received IP/TCP packet (already filtered to this peer
 // by the caller). It returns any packets to send in reply (handshake responses)
 // and any datagram payloads recovered for delivery upward.
 func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {

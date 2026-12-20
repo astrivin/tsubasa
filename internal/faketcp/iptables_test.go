@@ -1,170 +1,177 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build linux
+
 package faketcp
 
 import (
 	"errors"
+	"net/netip"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestIptablesRSTArgsAreTaggedAndScoped(t *testing.T) {
-	got := iptablesRSTArgs("-D", onePort(4500))
-	want := []string{
-		"-w", "-D", "OUTPUT",
-		"-p", "tcp",
-		"--sport", "4500",
-		"--tcp-flags", "RST", "RST",
-		"-m", "comment", "--comment", rstDropComment,
-		"-j", "DROP",
+func TestRSTDropScope(t *testing.T) {
+	for _, ip := range []string{"198.51.100.10", "2001:db8::10"} {
+		server := netip.AddrPortFrom(netip.MustParseAddr(ip), 443)
+		got := iptablesRSTArgs("-D", rstScope{remote: server}, "our-rule")
+		want := []string{"-w", "5", "-t", "raw", "-D", "OUTPUT", "-p", "tcp", "-d", ip, "--dport", "443", "--tcp-flags", "RST", "RST", "-m", "comment", "--comment", "our-rule", "-j", "DROP"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("client rule: got %q, want %q", got, want)
+		}
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("iptablesRSTArgs mismatch\n got=%q\nwant=%q", got, want)
+	args := iptablesRSTArgs("-I", rstScope{local: netip.IPv6Unspecified(), ports: portRange{4500, 4507}}, "listener")
+	if !strings.Contains(strings.Join(args, " "), "-I OUTPUT 1 -p tcp --sport 4500:4507") {
+		t.Fatalf("range rule: %q", args)
 	}
 }
 
-// A range of ports is one rule, spelt as each tool spells a range.
-func TestARangeOfPortsIsOneRule(t *testing.T) {
-	r := portRange{4500, 4507}
-	if got := iptablesRSTArgs("-I", r); got[6] != "4500:4507" {
-		t.Fatalf("iptables is given %q for the range", got[6])
-	}
-	old := nftExec
-	defer func() { nftExec = old }()
-	var rule []string
-	nftExec = func(args ...string) ([]byte, error) {
-		if args[0] == "list" {
-			return nil, errors.New("no such table")
-		}
-		if args[0] == "add" && args[1] == "rule" {
-			rule = args
-		}
-		return nil, nil
-	}
-	if _, err := addRSTDropNft(r); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(rule, " ") != "add rule inet tsubasa_faketcp_4500_4507 out tcp sport 4500-4507 tcp flags & rst == rst drop" {
-		t.Fatalf("nft is given %q", rule)
-	}
-}
-
-func TestAddRSTDropOwnsOnlyInsertedRule(t *testing.T) {
+func TestClientRSTHoldsShareAcrossReconnects(t *testing.T) {
 	old := iptablesExec
 	defer func() { iptablesExec = old }()
-
 	var calls [][]string
 	iptablesExec = func(args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		return nil, nil // -C found an existing tagged rule.
-	}
-	owned, err := addRSTDrop(onePort(4500))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if owned {
-		t.Fatal("pre-existing tagged rule must not be owned by this process")
-	}
-	if len(calls) != 1 || calls[0][1] != "-C" {
-		t.Fatalf("calls = %v, want only -C", calls)
-	}
-
-	calls = nil
-	iptablesExec = func(args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		if args[1] == "-C" {
-			return nil, errors.New("absent")
-		}
-		return nil, nil // -I inserted our tagged rule.
-	}
-	owned, err = addRSTDrop(onePort(4501))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !owned {
-		t.Fatal("newly inserted tagged rule should be owned by this process")
-	}
-	if len(calls) != 2 || calls[0][1] != "-C" || calls[1][1] != "-I" {
-		t.Fatalf("calls = %v, want -C then -I", calls)
-	}
-
-	iptablesExec = func(args ...string) ([]byte, error) {
-		if args[1] == "-C" {
-			return nil, errors.New("absent")
-		}
-		return []byte("permission denied"), errors.New("insert failed")
-	}
-	owned, err = addRSTDrop(onePort(4502))
-	if err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("insert failure err = %v, want iptables output", err)
-	}
-	if owned {
-		t.Fatal("failed insert must not be owned")
-	}
-}
-
-func TestDelRSTDropDeletesOnlyTheScopedTaggedRule(t *testing.T) {
-	old := iptablesExec
-	defer func() { iptablesExec = old }()
-	var got []string
-	iptablesExec = func(args ...string) ([]byte, error) {
-		got = append([]string(nil), args...)
+		calls = append(calls, slices.Clone(args))
 		return nil, nil
 	}
-	if err := delRSTDrop(onePort(4503)); err != nil {
+	server := netip.MustParseAddrPort("198.51.100.10:443")
+	app, err := HoldClientFirewall(server)
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := iptablesRSTArgs("-D", onePort(4503))
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("delete args = %q, want %q", got, want)
+	defer app.Close()
+	for i := 0; i < 3; i++ {
+		conn, err := HoldClientFirewall(server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(calls) != 1 || calls[0][4] != "-I" {
+		t.Fatalf("reconnect changed the rule: %q", calls)
+	}
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[1][4] != "-D" {
+		t.Fatalf("final close did not delete one rule: %q", calls)
+	}
+	if got, want := calls[1][6:], calls[0][7:]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cleanup changed its match: got %q, want %q", got, want)
+	}
+	_ = app.Close()
+	if len(calls) != 2 {
+		t.Fatal("Close removed the rule twice")
 	}
 }
 
-// A host with nft and no iptables command: the rule goes in a table of its
-// own for the port, a table already there is left to the process that made
-// it, and what was made is taken away whole.
-func TestWithoutIptablesTheRuleIsAnNftTableOfItsOwn(t *testing.T) {
+func TestIndependentRSTOwnersHavePrivateRules(t *testing.T) {
+	old4, old6 := iptablesExec, ip6tablesExec
+	defer func() { iptablesExec, ip6tablesExec = old4, old6 }()
+	iptablesExec = func(...string) ([]byte, error) { t.Fatal("IPv6 used iptables"); return nil, nil }
+	var calls [][]string
+	ip6tablesExec = func(args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return nil, nil
+	}
+	scope := rstScope{remote: netip.MustParseAddrPort("[2001:db8::1]:443")}
+	first, err := addRSTDrop(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := addRSTDrop(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := func(a []string) string { return a[slices.Index(a, "--comment")+1] }
+	if tag(calls[0]) == tag(calls[1]) {
+		t.Fatal("independent owners share a tag")
+	}
+	if err := first(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second(); err != nil {
+		t.Fatal(err)
+	}
+	if tag(calls[2]) != tag(calls[0]) || tag(calls[3]) != tag(calls[1]) {
+		t.Fatal("cleanup removed another owner's rule")
+	}
+}
+
+func TestNFTFallbackAndRollback(t *testing.T) {
 	oldIpt, oldNft := iptablesExec, nftExec
 	defer func() { iptablesExec, nftExec = oldIpt, oldNft }()
 	iptablesExec = func(...string) ([]byte, error) { return nil, &exec.Error{Name: "iptables", Err: exec.ErrNotFound} }
-	tables := map[string]bool{}
-	var rules []string
-	nftExec = func(args ...string) ([]byte, error) {
-		line := strings.Join(args, " ")
-		switch {
-		case args[0] == "list":
-			if !tables[args[3]] {
-				return []byte("Error: No such file or directory"), errors.New("exit status 1")
+	for _, failRule := range []bool{false, true} {
+		var calls [][]string
+		nftExec = func(args ...string) ([]byte, error) {
+			calls = append(calls, slices.Clone(args))
+			if failRule && args[0] == "add" && args[1] == "rule" {
+				return []byte("no permission"), errors.New("denied")
 			}
-		case args[0] == "add" && args[1] == "table":
-			tables[args[3]] = true
-		case args[0] == "add" && args[1] == "rule":
-			rules = append(rules, line)
-		case args[0] == "delete":
-			if !tables[args[3]] {
-				return nil, errors.New("exit status 1")
+			return nil, nil
+		}
+		remove, err := addRSTDrop(rstScope{remote: netip.MustParseAddrPort("198.51.100.10:443")})
+		if failRule {
+			if err == nil || !strings.Contains(err.Error(), "no permission") {
+				t.Fatalf("rule failure was not reported: %v", err)
 			}
-			delete(tables, args[3])
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remove(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(calls) != 4 || calls[3][0] != "delete" || calls[3][3] != calls[0][3] {
+			t.Fatalf("private table cleanup: %q", calls)
+		}
+		if !strings.Contains(strings.Join(calls[1], " "), "priority -300") {
+			t.Fatal("nft RST drop runs after conntrack")
+		}
+		if !strings.Contains(strings.Join(calls[2], " "), "ip daddr 198.51.100.10 tcp dport 443") {
+			t.Fatalf("wrong nft destination scope: %q", calls[2])
+		}
+	}
+}
+
+func TestRSTPermissionFailureDoesNotFallBack(t *testing.T) {
+	oldIpt, oldNft := iptablesExec, nftExec
+	defer func() { iptablesExec, nftExec = oldIpt, oldNft }()
+	iptablesExec = func(...string) ([]byte, error) { return []byte("permission denied"), errors.New("failed") }
+	nftExec = func(...string) ([]byte, error) { t.Fatal("unexpected nft fallback"); return nil, nil }
+	if _, err := HoldClientFirewall(netip.MustParseAddrPort("198.51.100.10:444")); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("missing permission error: %v", err)
+	}
+}
+
+func TestRSTCleanupFailureIsReturned(t *testing.T) {
+	old := iptablesExec
+	defer func() { iptablesExec = old }()
+	calls := 0
+	iptablesExec = func(args ...string) ([]byte, error) {
+		calls++
+		if args[4] == "-D" {
+			return []byte("cleanup denied"), errors.New("denied")
 		}
 		return nil, nil
 	}
-	owned, err := addRSTDrop(onePort(4600))
-	if err != nil || !owned || !tables["tsubasa_faketcp_4600"] {
-		t.Fatalf("the first on the port: owned %v, err %v, tables %v", owned, err, tables)
+	hold, err := HoldClientFirewall(netip.MustParseAddrPort("198.51.100.10:445"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if want := "add rule inet tsubasa_faketcp_4600 out tcp sport 4600 tcp flags & rst == rst drop"; len(rules) != 1 || rules[0] != want {
-		t.Fatalf("the rule: %q, want %q", rules, want)
+	for i := 0; i < 2; i++ {
+		if err := hold.Close(); err == nil || !strings.Contains(err.Error(), "cleanup denied") {
+			t.Fatalf("cleanup error: %v", err)
+		}
 	}
-	if owned, err := addRSTDrop(onePort(4600)); err != nil || owned {
-		t.Fatalf("a second on the port: owned %v, err %v", owned, err)
-	}
-	if err := delRSTDrop(onePort(4600)); err != nil || len(tables) != 0 {
-		t.Fatalf("taking it away: %v, tables left %v", err, tables)
-	}
-	nftExec = func(...string) ([]byte, error) { return nil, &exec.Error{Name: "nft", Err: exec.ErrNotFound} }
-	if _, err := addRSTDrop(onePort(4601)); err == nil || !strings.Contains(err.Error(), "neither") {
-		t.Fatalf("a host with neither: %v", err)
+	if calls != 2 {
+		t.Fatalf("repeated Close retried commands: %d", calls)
 	}
 }

@@ -52,6 +52,26 @@ func TestConfigValidateRejectsUnknownTransport(t *testing.T) {
 	}
 }
 
+func TestConfigAllowsFakeTCPPathsAndChecksTLSMTU(t *testing.T) {
+	cfg := probeCfg()
+	cfg.Paths = 4
+	for _, transport := range []string{"udp", "faketcp", "auto"} {
+		cfg.Transport = transport
+		if err := cfg.Validate(); err != nil || cfg.paths() != 4 {
+			t.Fatalf("%s with four paths: %v", transport, err)
+		}
+	}
+	cfg.Transport, cfg.Look, cfg.LookName = "faketcp", "tls", "www.example.org"
+	cfg.MaxWire = 1232
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("IPv6 minimum MTU should fit: %v", err)
+	}
+	cfg.MaxWire--
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("TLS segment budget below the supported minimum was accepted")
+	}
+}
+
 func TestConfigValidateRejectsInvalidOperationalSettings(t *testing.T) {
 	base := Config{PSK: crypto.DerivePSK("test"), MaxWire: 1452, Policy: sizing.Auto}
 	cases := map[string]func(*Config){

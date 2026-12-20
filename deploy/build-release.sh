@@ -100,10 +100,12 @@ for target in "${targets[@]}"; do
 	fi
 	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md PROTOCOL.md "$out/"
 	# The README links to it; yamabiko's tree has none.
-	if [ -f docs/how-it-works.md ]; then
-		mkdir -p "$out/docs"
-		cp docs/how-it-works.md "$out/docs/"
-	fi
+	for doc in docs/how-it-works.md docs/faketcp-guide.zh-CN.md docs/faketcp-validation.md; do
+		if [ -f "$doc" ]; then
+			mkdir -p "$out/docs"
+			cp "$doc" "$out/docs/"
+		fi
+	done
 	cp -r deploy "$out/deploy"
 	# Fixed order, owner, times and modes, and no timestamp in the gzip header:
 	# the archive depends on its contents alone. A zip the same way, written by

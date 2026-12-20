@@ -35,9 +35,10 @@ type multiWire struct {
 	closed chan struct{} // closed by Close
 	once   sync.Once
 
-	mu       sync.Mutex
-	deadline time.Time
-	all      []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	mu              sync.Mutex
+	deadline        time.Time
+	deadlineChanged chan struct{}
+	all             []*pathWire // every wire not yet closed, those exchanged away and still read among them
 }
 
 // pathWire is one wire of a multiWire.
@@ -56,9 +57,10 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan []byte, 256),
-		failed: make(chan error, 1),
-		closed: make(chan struct{}),
+		in:              make(chan []byte, 256),
+		failed:          make(chan error, 1),
+		closed:          make(chan struct{}),
+		deadlineChanged: make(chan struct{}),
 	}
 	pw := &pathWire{w: first}
 	m.paths[0].Store(pw)
@@ -178,34 +180,49 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		}
 		m.direct.Unlock()
 	}
-	m.mu.Lock()
-	deadline := m.deadline
-	m.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			// Still take a datagram that is already waiting, as a socket would.
-			select {
-			case b := <-m.in:
-				return m.take(p, b), nil
-			default:
-				return 0, os.ErrDeadlineExceeded
-			}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		timeout = t.C
-	}
-	select {
-	case b := <-m.in:
-		return m.take(p, b), nil
-	case err := <-m.failed:
-		return 0, err
-	case <-timeout:
-		return 0, os.ErrDeadlineExceeded
-	case <-m.closed:
-		return 0, net.ErrClosed
+	}()
+	for {
+		m.mu.Lock()
+		deadline, changed := m.deadline, m.deadlineChanged
+		m.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		var timeout <-chan time.Time
+		if !deadline.IsZero() {
+			d := time.Until(deadline)
+			if d <= 0 {
+				// Still take a datagram that is already waiting, as a socket would.
+				select {
+				case b := <-m.in:
+					return m.take(p, b), nil
+				default:
+					return 0, os.ErrDeadlineExceeded
+				}
+			}
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				timer.Reset(d)
+			}
+			timeout = timer.C
+		}
+		select {
+		case b := <-m.in:
+			return m.take(p, b), nil
+		case err := <-m.failed:
+			return 0, err
+		case <-timeout:
+			// Recheck a deadline changed just as its old timer fired.
+		case <-m.closed:
+			return 0, net.ErrClosed
+		case <-changed:
+		}
 	}
 }
 
@@ -234,6 +251,8 @@ func (m *multiWire) Write(p []byte) (int, error) {
 func (m *multiWire) SetReadDeadline(t time.Time) error {
 	m.mu.Lock()
 	m.deadline = t
+	close(m.deadlineChanged)
+	m.deadlineChanged = make(chan struct{})
 	m.mu.Unlock()
 	if !m.fanned.Load() {
 		// One wire, read as itself: the deadline is its own. (If it has just

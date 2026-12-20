@@ -5,6 +5,7 @@ package faketcp
 import (
 	"bytes"
 	"encoding/binary"
+	"net/netip"
 	"testing"
 )
 
@@ -15,7 +16,7 @@ var (
 
 func TestPacketRoundTrip(t *testing.T) {
 	in := segment{
-		srcIP: cIP, dstIP: sIP, srcPort: 40000, dstPort: 443,
+		srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 40000, dstPort: 443,
 		seq: 0x11223344, ack: 0x55667788, flags: flagPSH | flagACK,
 		payload: []byte("tsubasa over fake tcp"),
 	}
@@ -28,13 +29,13 @@ func TestPacketRoundTrip(t *testing.T) {
 		out.ack != in.ack || out.flags != in.flags || string(out.payload) != string(in.payload) {
 		t.Fatalf("round trip mismatch: %+v", out)
 	}
-	if out.srcIP != cIP || out.dstIP != sIP {
+	if out.srcIP != netip.AddrFrom4(cIP) || out.dstIP != netip.AddrFrom4(sIP) {
 		t.Fatalf("ip mismatch: %v -> %v", out.srcIP, out.dstIP)
 	}
 }
 
 func TestChecksumRejectsCorruption(t *testing.T) {
-	pkt := buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 1, dstPort: 2, seq: 9, flags: flagACK, payload: []byte("abcd")})
+	pkt := buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 1, dstPort: 2, seq: 9, flags: flagACK, payload: []byte("abcd")})
 	pkt[len(pkt)-1] ^= 0xFF // flip a payload byte
 	if _, err := parsePacket(pkt); err != errChecksum {
 		t.Fatalf("corrupted packet should fail checksum, got %v", err)
@@ -48,7 +49,7 @@ func TestNonTCPRejected(t *testing.T) {
 }
 
 func TestInvalidIPTotalLengthRejected(t *testing.T) {
-	pkt := buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 1, dstPort: 2, flags: flagACK})
+	pkt := buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 1, dstPort: 2, flags: flagACK})
 	for _, total := range []uint16{0, ipv4HdrLen + tcpHdrLen - 1, uint16(len(pkt) + 1)} {
 		bad := append([]byte(nil), pkt...)
 		binary.BigEndian.PutUint16(bad[2:4], total)
@@ -138,7 +139,7 @@ func TestAResetOffTheByteExpectedDoesNotEndTheConnection(t *testing.T) {
 	handshake(t, cli, srv)
 	srv.OnPacket(cli.Seal([]byte("hello")))
 	reset := func(seq uint32) []byte {
-		return buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 40000, dstPort: 443, seq: seq, ack: 5001, flags: flagRST | flagACK, ttl: 64})
+		return buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 40000, dstPort: 443, seq: seq, ack: 5001, flags: flagRST | flagACK, ttl: 64})
 	}
 	next := uint32(1001 + 5)
 	for _, seq := range []uint32{3, 0, next - 1, next + 1<<30} {
@@ -168,7 +169,7 @@ func TestAResetThatDoesNotAnswerTheSYNIsDropped(t *testing.T) {
 	cli := NewEndpoint(cIP, 40000, sIP, 443, 1000, false)
 	cli.Open()
 	refuse := func(ack uint32) []byte {
-		return buildPacket(segment{srcIP: sIP, dstIP: cIP, srcPort: 443, dstPort: 40000, ack: ack, flags: flagRST | flagACK, ttl: 64})
+		return buildPacket(segment{srcIP: netip.AddrFrom4(sIP), dstIP: netip.AddrFrom4(cIP), srcPort: 443, dstPort: 40000, ack: ack, flags: flagRST | flagACK, ttl: 64})
 	}
 	cli.OnPacket(refuse(77))
 	if cli.st != stateSynSent {
@@ -183,7 +184,7 @@ func TestAResetThatDoesNotAnswerTheSYNIsDropped(t *testing.T) {
 	srv := NewEndpoint(sIP, 443, cIP, 40000, 5000, true)
 	srv.OnPacket(cli.Open())
 	abort := func(seq uint32) []byte {
-		return buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 40000, dstPort: 443, seq: seq, flags: flagRST, ttl: 64})
+		return buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 40000, dstPort: 443, seq: seq, flags: flagRST, ttl: 64})
 	}
 	srv.OnPacket(abort(1000 + 1<<20))
 	if srv.st != stateSynRcvd {
@@ -296,19 +297,19 @@ func TestTheAcknowledgementDoesNotGoBack(t *testing.T) {
 // in kind, and no window is scaled.
 func TestAPeerWithoutOptionsIsAnsweredWithoutScale(t *testing.T) {
 	srv := NewEndpoint(sIP, 443, cIP, 40000, 5000, true)
-	bare := buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 40000, dstPort: 443, seq: 1000, flags: flagSYN, window: 0xFFFF, ttl: 64})
+	bare := buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 40000, dstPort: 443, seq: 1000, flags: flagSYN, window: 0xFFFF, ttl: 64})
 	out, _ := srv.OnPacket(bare)
 	a, _ := parsePacket(out[0])
 	if want := []byte{2, 4, 5, 0xb4}; !bytes.Equal(a.options, want) {
 		t.Fatalf("the SYN-ACK to a SYN without options has options %v, want %v", a.options, want)
 	}
-	srv.OnPacket(buildPacket(segment{srcIP: cIP, dstIP: sIP, srcPort: 40000, dstPort: 443, seq: 1001, ack: 5001, flags: flagACK, window: 0xFFFF, ttl: 64}))
+	srv.OnPacket(buildPacket(segment{srcIP: netip.AddrFrom4(cIP), dstIP: netip.AddrFrom4(sIP), srcPort: 40000, dstPort: 443, seq: 1001, ack: 5001, flags: flagACK, window: 0xFFFF, ttl: 64}))
 	if d, _ := parsePacket(srv.Seal([]byte("x"))); d.window != 64128 {
 		t.Fatalf("a window with no scale agreed is %d in the field, want the %d it is", d.window, 64128)
 	}
 	cli := NewEndpoint(cIP, 40000, sIP, 443, 1000, false)
 	cli.Open()
-	cli.OnPacket(buildPacket(segment{srcIP: sIP, dstIP: cIP, srcPort: 443, dstPort: 40000, seq: 5000, ack: 1001, flags: flagSYN | flagACK, window: 0xFFFF, ttl: 64}))
+	cli.OnPacket(buildPacket(segment{srcIP: netip.AddrFrom4(sIP), dstIP: netip.AddrFrom4(cIP), srcPort: 443, dstPort: 40000, seq: 5000, ack: 1001, flags: flagSYN | flagACK, window: 0xFFFF, ttl: 64}))
 	if d, _ := parsePacket(cli.Seal([]byte("x"))); d.window != 0xFFFF {
 		t.Fatalf("the dialer's window with no scale agreed is %d in the field, want %d", d.window, 0xFFFF)
 	}
@@ -320,7 +321,7 @@ func TestAPeerWithoutOptionsIsAnsweredWithoutScale(t *testing.T) {
 func TestAnotherStacksPacketsGoOutAsLinuxs(t *testing.T) {
 	l := NewLinuxLook()
 	pkt := func(flags uint8, port uint16, opts []byte, id uint16) []byte {
-		b := buildPacket(segment{srcIP: sIP, dstIP: cIP, srcPort: 443, dstPort: port, seq: 9, ack: 5, flags: flags, options: opts, window: 29184, id: id, ttl: 64})
+		b := buildPacket(segment{srcIP: netip.AddrFrom4(sIP), dstIP: netip.AddrFrom4(cIP), srcPort: 443, dstPort: port, seq: 9, ack: 5, flags: flags, options: opts, window: 29184, id: id, ttl: 64})
 		b[6] = 0 // the other stack did not say "don't fragment"
 		return b
 	}

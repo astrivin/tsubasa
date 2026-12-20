@@ -15,7 +15,7 @@ import (
 // The client side of the fake-TCP wire, and what the raw sockets of
 // raw_linux.go and raw_windows.go share.
 
-const recvBufLen = 65535
+const recvBufLen = 65535 + ipv6HdrLen
 
 var errClosed = errors.New("faketcp: socket closed")
 
@@ -30,10 +30,10 @@ func (s *rawSock) start() { go s.readLoop() }
 // take hands a received packet addressed to one of our ports to onPkt.
 func (s *rawSock) take(pkt []byte) {
 	seg, err := parsePacket(pkt)
-	if err != nil || !s.ports.has(seg.dstPort) {
+	if err != nil || !s.ports.has(seg.dstPort) || (!s.localIP.IsUnspecified() && seg.dstIP != s.localIP) {
 		return
 	}
-	src := netip.AddrPortFrom(netip.AddrFrom4(seg.srcIP), seg.srcPort)
+	src := netip.AddrPortFrom(seg.srcIP, seg.srcPort)
 	s.onPkt(src, seg.dstIP, append([]byte(nil), pkt...))
 }
 
@@ -52,26 +52,28 @@ func (s *rawSock) deliver(data []byte, peer netip.AddrPort) {
 type Conn struct {
 	s         *rawSock
 	ep        *Endpoint
-	serverIP  [4]byte
-	deadline  time.Time
-	dmu       sync.Mutex
+	serverIP  netip.Addr
+	deadline  readDeadline
 	closeOnce sync.Once
 }
 
 // Dial brings up a fake-TCP connection from localIP:localPort to server. It
-// retransmits the SYN until the handshake completes or timeout elapses.
+// reserves a kernel-selected TCP port when localPort is zero and retransmits
+// the SYN until the handshake completes or timeout elapses.
 func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint32, timeout time.Duration) (WireConn, error) {
-	if !localIP.Is4() || !server.Addr().Is4() {
-		return nil, errors.New("faketcp: IPv4 only (v1)")
+	localIP = localIP.Unmap()
+	server = netip.AddrPortFrom(server.Addr().Unmap(), server.Port())
+	if !localIP.IsValid() || !server.IsValid() || localIP.Is4() != server.Addr().Is4() || server.Port() == 0 ||
+		localIP.IsUnspecified() || server.Addr().IsUnspecified() || localIP.Zone() != "" || server.Addr().Zone() != "" {
+		return nil, errors.New("faketcp: local and server addresses must have the same IP family and a nonzero server port")
 	}
-	lip, sip := localIP.As4(), server.Addr().As4()
-	ep := NewEndpoint(lip, localPort, sip, server.Port(), isn, false)
-	c := &Conn{ep: ep, serverIP: sip}
-	s, err := openRawSock(localPort, server, func(src netip.AddrPort, _ [4]byte, raw []byte) {
+	sip := server.Addr()
+	c := &Conn{serverIP: sip}
+	s, err := openRawSock(localIP, localPort, server, func(src netip.AddrPort, _ netip.Addr, raw []byte) {
 		if src != server { // only our server
 			return
 		}
-		send, deliver := ep.OnPacket(raw)
+		send, deliver := c.ep.OnPacket(raw)
 		for _, p := range send {
 			_ = c.s.send(p, sip)
 		}
@@ -83,14 +85,15 @@ func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint3
 		return nil, err
 	}
 	c.s = s
+	c.ep = newEndpoint(localIP, s.ports.first, sip, server.Port(), isn, false)
 	s.start() // safe now: c.s is set, so a fast reply can't hit a nil socket
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if syn := ep.Open(); syn != nil {
+		if syn := c.ep.Open(); syn != nil {
 			_ = s.send(syn, sip)
 		}
-		if waitFor(func() bool { return ep.Established() }, 300*time.Millisecond) {
+		if waitFor(func() bool { return c.ep.Established() }, min(300*time.Millisecond, time.Until(deadline))) {
 			return c, nil
 		}
 	}
@@ -113,29 +116,12 @@ func (c *Conn) Write(b []byte) (int, error) {
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
-	c.dmu.Lock()
-	dl := c.deadline
-	c.dmu.Unlock()
-	var timer <-chan time.Time
-	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timer = t.C
-	}
-	select {
-	case it := <-c.s.recvCh:
-		return copy(b, it.data), nil
-	case <-timer:
-		return 0, timeoutError{}
-	case <-c.s.closed:
-		return 0, errors.New("faketcp: closed")
-	}
+	n, _, err := c.deadline.read(b, c.s.recvCh, c.s.closed)
+	return n, err
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	c.dmu.Lock()
-	c.deadline = t
-	c.dmu.Unlock()
+	c.deadline.set(t)
 	return nil
 }
 
@@ -144,9 +130,8 @@ func (c *Conn) Close() error {
 		if rst := c.ep.Reset(); rst != nil {
 			_ = c.s.send(rst, c.serverIP)
 		}
-		c.s.close()
 	})
-	return nil
+	return c.s.close()
 }
 
 // ---- helpers -----------------------------------------------------------------

@@ -18,3 +18,7 @@ func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint3
 func ListenPorts(first, last uint16, baseISN uint32) (WirePacketConn, error) {
 	return nil, ErrUnsupported
 }
+
+func ListenAddrPorts(local netip.Addr, first, last uint16, baseISN uint32) (WirePacketConn, error) {
+	return nil, ErrUnsupported
+}

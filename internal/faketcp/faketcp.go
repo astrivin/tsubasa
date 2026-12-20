@@ -10,7 +10,7 @@
 // phantun/mimic approach (header rewrite, no faketcp state machine of the kernel's),
 // kept entirely in userspace over raw sockets (see raw_linux.go).
 //
-// This file is the portable, syscall-free core: IPv4/TCP header (de)serialisation
+// This file is the portable, syscall-free core: IP/TCP header (de)serialisation
 // and the per-connection Endpoint state machine. It is unit-tested by running two
 // Endpoints against each other in memory; the OS glue lives in raw_linux.go.
 package faketcp
@@ -18,6 +18,7 @@ package faketcp
 import (
 	"encoding/binary"
 	"errors"
+	"net/netip"
 )
 
 // TCP flag bits.
@@ -31,6 +32,7 @@ const (
 
 const (
 	ipv4HdrLen = 20
+	ipv6HdrLen = 40
 	tcpHdrLen  = 20 // of a data segment: options go with the SYNs alone
 	// HdrOverhead is the per-datagram wire cost of the IPv4+TCP framing vs the
 	// bare payload; callers reduce their MTU budget by this (vs UDP's 8 over IP,
@@ -45,13 +47,13 @@ const (
 
 var (
 	errShort    = errors.New("faketcp: packet too short")
-	errNotTCP   = errors.New("faketcp: not an IPv4/TCP packet")
+	errNotTCP   = errors.New("faketcp: not an IP/TCP packet")
 	errChecksum = errors.New("faketcp: bad TCP checksum")
 )
 
 // segment is a parsed TCP segment (the fields we use).
 type segment struct {
-	srcIP, dstIP     [4]byte
+	srcIP, dstIP     netip.Addr
 	srcPort, dstPort uint16
 	seq, ack         uint32
 	flags            uint8
@@ -65,28 +67,42 @@ type segment struct {
 	ttl     uint8
 }
 
-// buildPacket marshals a full IPv4+TCP packet with both checksums.
+// buildPacket marshals a full IP+TCP packet with its checksums.
 func buildPacket(s segment) []byte {
+	if !s.srcIP.IsValid() || !s.dstIP.IsValid() || s.srcIP.Is4() != s.dstIP.Is4() {
+		return nil
+	}
 	hdr := tcpHdrLen + len(s.options)
-	total := ipv4HdrLen + hdr + len(s.payload)
-	if total > 0xFFFF {
-		return nil // payload would overflow the IPv4 total-length field; caller must cap
+	iphdr := ipv4HdrLen
+	if s.srcIP.Is6() {
+		iphdr = ipv6HdrLen
+	}
+	total := iphdr + hdr + len(s.payload)
+	if (iphdr == ipv4HdrLen && total > 0xFFFF) || total-iphdr > 0xFFFF {
+		return nil // the IP length field cannot represent this packet
 	}
 	b := make([]byte, total)
 
-	// IPv4 header.
-	b[0] = 0x45 // version 4, IHL 5
-	binary.BigEndian.PutUint16(b[2:4], uint16(total))
-	binary.BigEndian.PutUint16(b[4:6], s.id)
-	b[6] = 0x40 // don't fragment
-	b[8] = s.ttl
-	b[9] = 6 // protocol = TCP
-	copy(b[12:16], s.srcIP[:])
-	copy(b[16:20], s.dstIP[:])
-	binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
+	if iphdr == ipv4HdrLen {
+		b[0] = 0x45 // version 4, IHL 5
+		binary.BigEndian.PutUint16(b[2:4], uint16(total))
+		binary.BigEndian.PutUint16(b[4:6], s.id)
+		b[6] = 0x40 // don't fragment
+		b[8], b[9] = s.ttl, 6
+		src, dst := s.srcIP.As4(), s.dstIP.As4()
+		copy(b[12:16], src[:])
+		copy(b[16:20], dst[:])
+		binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
+	} else {
+		b[0], b[6], b[7] = 0x60, 6, s.ttl
+		binary.BigEndian.PutUint16(b[4:6], uint16(total-iphdr))
+		src, dst := s.srcIP.As16(), s.dstIP.As16()
+		copy(b[8:24], src[:])
+		copy(b[24:40], dst[:])
+	}
 
 	// TCP header.
-	t := b[ipv4HdrLen:]
+	t := b[iphdr:]
 	binary.BigEndian.PutUint16(t[0:2], s.srcPort)
 	binary.BigEndian.PutUint16(t[2:4], s.dstPort)
 	binary.BigEndian.PutUint32(t[4:8], s.seq)
@@ -100,22 +116,39 @@ func buildPacket(s segment) []byte {
 	return b
 }
 
-// parsePacket decodes an IPv4+TCP packet, verifying the TCP checksum.
+// parsePacket decodes an IP+TCP packet, verifying the TCP checksum. IPv6 raw
+// sockets supply TCP after the kernel processes extension headers; their receive
+// adapter supplies a plain IPv6 header here.
 func parsePacket(b []byte) (segment, error) {
 	var s segment
 	if len(b) < ipv4HdrLen {
 		return s, errShort
 	}
-	if b[0]>>4 != 4 || b[9] != 6 {
+	var ihl, total int
+	switch b[0] >> 4 {
+	case 4:
+		if b[9] != 6 {
+			return s, errNotTCP
+		}
+		ihl, total = int(b[0]&0x0F)*4, int(binary.BigEndian.Uint16(b[2:4]))
+		if ihl < ipv4HdrLen {
+			return s, errShort
+		}
+		s.srcIP, s.dstIP = netip.AddrFrom4([4]byte(b[12:16])), netip.AddrFrom4([4]byte(b[16:20]))
+		s.id, s.ttl = binary.BigEndian.Uint16(b[4:6]), b[8]
+	case 6:
+		if len(b) < ipv6HdrLen {
+			return s, errShort
+		}
+		if b[6] != 6 {
+			return s, errNotTCP
+		}
+		ihl, total = ipv6HdrLen, ipv6HdrLen+int(binary.BigEndian.Uint16(b[4:6]))
+		s.srcIP, s.dstIP = netip.AddrFrom16([16]byte(b[8:24])), netip.AddrFrom16([16]byte(b[24:40]))
+		s.ttl = b[7]
+	default:
 		return s, errNotTCP
 	}
-	ihl := int(b[0]&0x0F) * 4
-	if ihl < ipv4HdrLen || len(b) < ihl+tcpHdrLen {
-		return s, errShort
-	}
-	copy(s.srcIP[:], b[12:16])
-	copy(s.dstIP[:], b[16:20])
-	total := int(binary.BigEndian.Uint16(b[2:4]))
 	if total < ihl+tcpHdrLen || total > len(b) {
 		return s, errShort
 	}
@@ -131,7 +164,6 @@ func parsePacket(b []byte) (segment, error) {
 	s.flags = t[13]
 	s.window = binary.BigEndian.Uint16(t[14:16])
 	s.options = t[tcpHdrLen:dataOff]
-	s.id, s.ttl = binary.BigEndian.Uint16(b[4:6]), b[8]
 	s.payload = t[dataOff:]
 	if tcpChecksum(s.srcIP, s.dstIP, t, nil) != 0 {
 		return s, errChecksum
@@ -158,7 +190,7 @@ func checksum(b []byte) uint16 {
 // When the header's checksum field is already set, the result is 0 iff it is valid
 // (so parse can verify by passing the segment with its checksum in place and nil
 // payload-append — the payload is contiguous in tcp here).
-func tcpChecksum(src, dst [4]byte, tcp, payload []byte) uint16 {
+func tcpChecksum(src, dst netip.Addr, tcp, payload []byte) uint16 {
 	var sum uint32
 	add := func(b []byte) {
 		for i := 0; i+1 < len(b); i += 2 {
@@ -172,12 +204,16 @@ func tcpChecksum(src, dst [4]byte, tcp, payload []byte) uint16 {
 	if len(payload) > 0 { // building: tcp is header only, payload separate
 		tcpLen = len(tcp) + len(payload)
 	}
-	var pseudo [12]byte
-	copy(pseudo[0:4], src[:])
-	copy(pseudo[4:8], dst[:])
-	pseudo[9] = 6
-	binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
-	add(pseudo[:])
+	if src.Is4() {
+		s, d := src.As4(), dst.As4()
+		add(s[:])
+		add(d[:])
+	} else {
+		s, d := src.As16(), dst.As16()
+		add(s[:])
+		add(d[:])
+	}
+	sum += uint32(tcpLen) + 6
 	if len(payload) > 0 {
 		// building: checksum field in tcp[16:18] is currently 0
 		add(tcp)

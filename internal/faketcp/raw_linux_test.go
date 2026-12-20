@@ -43,8 +43,8 @@ func rawTCPSockets(t *testing.T) int {
 // blocked on an fd is not woken when another thread closes the fd, so a wire that
 // only closed it left the loop blocked for good, and the socket alive under it.
 func TestClosingTheWireEndsItsReadLoop(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("raw sockets need root")
+	if os.Geteuid() != 0 || os.Getenv("TSUBASA_TEST_NETNS") != "1" {
+		t.Skip("raw sockets in a dedicated test network namespace")
 	}
 	old := iptablesExec
 	defer func() { iptablesExec = old }()

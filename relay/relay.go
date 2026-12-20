@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -94,7 +95,7 @@ type Config struct {
 	ReorderDepth int           // max out-of-order packets held before skipping a gap (default 256)
 	ReorderHold  time.Duration // max hold for a missing packet before treating it as lost (default 40ms; kept above the FEC flush interval so a reconstructed packet fills the gap before it is skipped)
 	Logger       *log.Logger
-	Paths        int // Client: sockets to the server, each a path of the session with a source port of its own (0 or 1: one); UDP transport only
+	Paths        int // Client: independent flows to the server (0 or 1: one); fake-TCP measures them all and carries traffic on the best one
 	// Hop (Client): after about this long a session that has carried
 	// something is left for a new one, made from fresh source ports with a
 	// handshake of its own, as a reconnection is: the new one is serving
@@ -123,6 +124,9 @@ type Config struct {
 	// connections they ask for (crypto.CapStream). Off, the server does not
 	// announce it and clients carry TCP inside the tunnel as before.
 	Streams bool
+	// StreamAllow (Server) permits TCP streams to these exact IP:port endpoints,
+	// including loopback. Other local targets and UDP keep their restrictions.
+	StreamAllow []netip.AddrPort
 	// NoTailRepair turns off the repair symbols a stream connection sends
 	// ahead of loss (internal/stream, stripe.go) on what this end sends:
 	// repairs then go only for what has been found lost.
@@ -213,7 +217,7 @@ func (c Config) ackTicks() int { return int(c.ackEvery() / pathTick) }
 
 // paths is how many paths a client opens.
 func (c Config) paths() int {
-	if c.Paths < 1 || (c.Transport != "" && c.Transport != "udp") || c.carry != nil {
+	if c.Paths < 1 || c.carry != nil {
 		return 1
 	}
 	return min(c.Paths, crypto.MaxPaths)
@@ -1200,13 +1204,16 @@ func (s *Server) accept(ctx context.Context, pkt []byte, addr *net.UDPAddr, only
 // (answer, once the session is where a packet of it would be found) and starts
 // serving it. Whichever handshake made the session, it is the same from here.
 func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey, addr *net.UDPAddr, answer func(*serverSession) error) {
-	cfg := s.cfg.linkConfig()
+	cfg := s.cfg.linkConfigFor(addr)
 	l, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)
 	if err != nil {
 		s.cfg.logf("link: %v", err)
 		return
 	}
 	l.JudgeOn(cfg.judgeOn)
+	if cfg.Transport == "faketcp" {
+		l.Carry(1)
+	}
 	if cfg.FEC.Enabled {
 		l.EnableFEC(cfg.FEC.maxGen(), cfg.FEC.minR())
 		if cfg.FEC.HARQ {
@@ -1823,7 +1830,8 @@ type Client struct {
 	keepalive time.Duration
 	cal       *calib.Calibrator
 
-	hsMu sync.Mutex // serializes (re)handshakes so failover and auth-recovery don't race
+	hsMu    sync.Mutex // serializes (re)handshakes and shutdown
+	closing bool       // under hsMu; no new wire may open after shutdown
 
 	obf         *obfs.Obfuscator // owned outer obfuscator (nil if Config.Obfs off); reused across re-handshakes so an autotuned shaping mode persists
 	autoFecMin  atomic.Int64     // autotuner's FEC redundancy floor (0 = use cfg default)
@@ -1839,17 +1847,19 @@ type Client struct {
 	tun       wireConn
 	link      *link.Link
 	lastHS    time.Time
-	wayOut    net.IP               // the local address the session was made from (watchWayOut)
-	sessionOf string               // the server the session is with
-	exp       explorer             // the flows it tries (exploreLoop)
-	dial      map[string]*dialPlan // by server: its ports, and which the next handshake goes to (dialports.go)
-	began     uint16               // the port the session was made on
-	lastRX    time.Time            // last time any datagram was decoded from the server (health)
-	lastTX    time.Time            // last time an application datagram was sent (health)
-	heard     uint64               // datagrams decoded from the server
-	kaSent    time.Time            // when the keepalive that waits for its answer was sent (keepaliveLoop; zero: none waits)
-	kaAt      uint64               // heard, when it was sent: the same since, and nothing has come
-	kaHeard   *link.Link           // the session the server has answered a keepalive on
+	wayOut    net.IP                       // the local address the session was made from (watchWayOut)
+	sessionOf string                       // the server the session is with
+	exp       explorer                     // the flows it tries (exploreLoop)
+	dial      map[string]*dialPlan         // by server: its ports, and which the next handshake goes to (dialports.go)
+	firewall  map[netip.AddrPort]io.Closer // fake-TCP destination rules held across reconnects
+	retired   map[wireConn]struct{}        // replaced wires still draining in-flight replies
+	began     uint16                       // the port the session was made on
+	lastRX    time.Time                    // last time any datagram was decoded from the server (health)
+	lastTX    time.Time                    // last time an application datagram was sent (health)
+	heard     uint64                       // datagrams decoded from the server
+	kaSent    time.Time                    // when the keepalive that waits for its answer was sent (keepaliveLoop; zero: none waits)
+	kaAt      uint64                       // heard, when it was sent: the same since, and nothing has come
+	kaHeard   *link.Link                   // the session the server has answered a keepalive on
 	// last calibration result, replayed onto a fresh link after re-handshake
 	haveCalib  bool
 	calWin     sizing.Window
@@ -1984,6 +1994,7 @@ func (c *Client) Start(ctx context.Context) error {
 	started := false
 	defer func() {
 		if !started {
+			c.closeFakeTCPFirewall()
 			c.started.Store(false)
 			close(done)
 			close(wireDone)
@@ -2156,12 +2167,19 @@ func (c *Client) closeWireOnDone(ctx context.Context, wireDone chan struct{}) {
 	// caller-owned (and may be reused by a TCP fallback), so only close the wire
 	// this client opened.
 	c.hsMu.Lock()
+	c.closing = true
 	c.mu.Lock()
 	w := c.tun
+	retired := c.retired
+	c.retired = nil
 	c.mu.Unlock()
 	if w != nil {
 		_ = w.Close()
 	}
+	for old := range retired {
+		_ = old.Close()
+	}
+	c.closeFakeTCPFirewall()
 	c.hsMu.Unlock()
 }
 
@@ -2757,7 +2775,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		setUDPBuffers(udp) // high-BDP paths need a big socket buffer or bursts drop (inner TCP reads loss)
 		wc = udp
 	}
-	cfg = cfg.linkConfig()
+	cfg = cfg.linkConfigFor(addr)
 	var tun wireConn
 	var sess *crypto.Session
 	var rtt time.Duration
@@ -2832,7 +2850,9 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		l.SetDiag(cfg.Diag)
 	}
 	_ = tun.SetReadDeadline(time.Time{})
-	if n := cfg.paths(); n > 1 {
+	if n := cfg.paths(); n > 1 && cfg.Transport == "faketcp" {
+		tun = dialFakeTCPPaths(tun, addr, cfg, obf, l)
+	} else if n > 1 {
 		// The session is made; the other paths are sockets of their own to the same
 		// server, which learns each from the first packet it authenticates on it.
 		var raws []wireConn
@@ -2885,6 +2905,9 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 }
 
 func (c *Client) handshake() error {
+	if c.closing {
+		return net.ErrClosed
+	}
 	server := c.currentServer()
 	cfg := c.cfg
 	curFakeTCP := c.currentWireFakeTCP()
@@ -2894,6 +2917,11 @@ func (c *Client) handshake() error {
 		cfg.Transport = "udp"
 	}
 	addr := c.dialAddr(server)
+	if curFakeTCP {
+		if err := c.holdFakeTCPFirewall(addr); err != nil {
+			return err
+		}
+	}
 	tun, l, err := dialHandshake(addr, cfg, c.obf)
 	if err != nil {
 		if next := c.dialFailed(server, addr); next != 0 {
@@ -2906,6 +2934,12 @@ func (c *Client) handshake() error {
 	c.mu.Lock()
 	c.began = uint16(addr.Port)
 	old, oldLink := c.tun, c.link
+	if old != nil {
+		if c.retired == nil {
+			c.retired = make(map[wireConn]struct{})
+		}
+		c.retired[old] = struct{}{}
+	}
 	sameServer := c.sessionOf == server.String()
 	c.sessionOf = server.String()
 	c.tun, c.link, c.lastHS, c.lastRX = tun, l, now, now
@@ -2965,6 +2999,11 @@ func (c *Client) arrival(l, old *link.Link, sameServer bool) []byte {
 // session (including FEC-reconstructed ones) before closing it. The old link is
 // no longer referenced by the client, so only this goroutine touches it.
 func (c *Client) drainOld(w wireConn, l *link.Link) {
+	defer func() {
+		c.mu.Lock()
+		delete(c.retired, w)
+		c.mu.Unlock()
+	}()
 	const grace = 2 * time.Second
 	// pumpWire may be inside a read of this old wire that began before
 	// handshake swapped c.tun/c.link: Link.Decode has one receiver, so that
@@ -3220,6 +3259,11 @@ func (c *Client) tryFakeTCPSwitch(handshake func() error) bool {
 // auto loop on success; the probe is torn down immediately (it only tests whether
 // the path passes TCP). A no-op result on platforms without fake-TCP support.
 func (c *Client) probeFakeTCP() {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.closing {
+		return
+	}
 	cfg := c.cfg
 	cfg.Transport = "faketcp" // what the switch will dial with, token and all
 	wc, err := dialFakeTCP(c.currentServer(), 3*time.Second, cfg.synISN(time.Now()))
