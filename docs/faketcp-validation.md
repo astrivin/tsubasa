@@ -123,6 +123,16 @@ All three independently packaged client binaries report the replacement
 The Android binary is AArch64 ELF64 PIE with `/system/bin/linker64`,
 `GOOS=android`, `GOARCH=arm64` and `CGO_ENABLED=0`.
 
+The first GitHub Actions builds also completed successfully:
+
+- [Core Build #1](https://github.com/astrivin/tsubasa/actions/runs/50602687290):
+  Linux amd64, artifact `tsubasa-linux-amd64`, code commit `6905dd8b945f`.
+- [Client Build #1](https://github.com/astrivin/yamabiko/actions/runs/50603009647):
+  Linux amd64 CLI, artifact `yamabiko-linux-amd64-cli`, commit `6103bcf06861`.
+
+These push-triggered bootstrap runs registered the workflows on the feature
+branches. Later builds can select a target with `workflow_dispatch`.
+
 ## Commands to reproduce
 
 For a checkout of both feature branches while developing together:
