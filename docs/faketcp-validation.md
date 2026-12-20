@@ -105,6 +105,24 @@ Windows amd64, macOS amd64/arm64 and FreeBSD amd64/arm64. Yamabiko passed the
 same seven targets and native Android arm64 with `CGO_ENABLED=0`. These are
 CLI builds; compiling the Windows Flutter panel was not performed here.
 
+### Final local results
+
+| Check | Result |
+| --- | --- |
+| Core full `go test -p 2 -timeout 10m ./...` | Passed; the stream and relay packages took 228.678 and 357.863 seconds. The final multiWire deadline edit was additionally checked with the focused race tests described above. |
+| Yamabiko full tests with `GOWORK=off` | Passed, including `internal/yamabiko` in 12.090 seconds. The core came from the downloaded fork version, not the adjacent workspace. |
+| `go vet ./...` | Passed for both repositories. |
+| Raw packet/firewall unit tests with `-race` | Passed; these do not install host firewall rules. |
+| Path selection, TLS look, candidate failure, shutdown and multiWire deadline tests with `-race` | Passed together in 31.640 seconds; the final deadline timer cases also passed three repeated runs. |
+| Forwarding and SOCKS startup cleanup tests with `-race` | Passed three repeated runs. |
+| Core release packaging | Linux amd64 tar.gz and Windows amd64 zip built successfully, including licenses and both new guides. |
+| Independent client release packaging | Linux amd64, Windows amd64 CLI and Android arm64 built with `GOWORK=off` and `WITH_GUI=0`; archive contents, executable modes and checksum manifests passed. |
+
+All three independently packaged client binaries report the replacement
+`github.com/astrivin/tsubasa v0.0.0-20261220083550-6905dd8b945f` in `go version -m`.
+The Android binary is AArch64 ELF64 PIE with `/system/bin/linker64`,
+`GOOS=android`, `GOARCH=arm64` and `CGO_ENABLED=0`.
+
 ## Commands to reproduce
 
 For a checkout of both feature branches while developing together:
