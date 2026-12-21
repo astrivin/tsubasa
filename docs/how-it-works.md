@@ -154,8 +154,9 @@ generation-based random linear code over GF(256):
 The arithmetic, a symbol times a coefficient added to another, goes by the
 processor's vector instructions where it has them (AVX-512 or AVX2 with
 GFNI, AVX2, NEON; a table elsewhere and in builds tagged `purego`); every
-kernel gives the same bytes, and `-version` names the one in use. What is
-lost is rebuilt by solving for it alone, the packets that arrived taken out
+kernel gives the same bytes, and `-version` names the one in use. With
+AVX-512 the sources are read where they lie, once for up to four symbols. What
+is lost is rebuilt by solving for it alone, the packets that arrived taken out
 of the repairs first.
 
 Repairs are sized to dodge the same drop window and are kept under the MTU, so

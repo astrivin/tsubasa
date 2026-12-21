@@ -12,6 +12,62 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 300.07 — 2026-12-20
+
+Nothing on the wire changed: 300.07 and 300.05, 300.04 or 1.0.0-rc.3 work
+together as those do.
+
+### Changed
+
+- **The packet layer's error correction makes its repairs without copying
+  each source first.** Each repair copied every source into a zeroed scratch
+  symbol before multiplying it in; now the length and the source are
+  multiplied in where they are, the repairs of one call share one
+  allocation, and an encoder that keeps no generation reuses its buffers.
+  A generation of 32 with 12 repairs: 1.3 to 1.4 times as fast with AVX2,
+  1.2 times with NEON, and with one encoder reused 64 allocations become 3.
+  (By aborkun, pull request 18.)
+- **Error correction on arm64 with plain NEON loads what it adds to beside
+  its source**: a symbol of 1200 bytes times a coefficient added to another
+  in 838 ns, not 1012, on a Cortex-A53. (By aborkun, pull request 17.)
+
+### Fixed
+
+- **A stream whose packets arrived behind one lost before them is let go
+  once both ends close it** (streams). Until it has heard how many packets
+  a stripe has, the far end says how many of them it holds, not that the
+  stripe is whole. A sender told it held them all took no note of what
+  those packets carried, so their bytes and the stream's end were never
+  acknowledged, and the closed stream was kept for as long as the
+  connection lasted. (Found by aborkun in pull request 16.)
+
+## 300.05 — 2026-12-20
+
+Nothing on the wire changed: 300.05 and 300.04 or 1.0.0-rc.3 work together
+as those two do.
+
+### Changed
+
+- **Error correction on AVX-512 with GFNI reads each packet once for up to
+  four repairs or lost pieces, and where it lies.** The stream layer codes
+  each packet as two halves. Making a stripe's repairs read every half once
+  a repair, after the sender had copied the stripe out for its first;
+  rebuilding read every half that arrived once for each half lost, or
+  copied them all first. Now up to four repairs, or four missing halves, are
+  made in one reading, and halves of up to four lengths (a stripe's have
+  two) are read where they lie; others are copied first. The packet layer's
+  rebuilding goes the same way. On a Ryzen 9 9950X3D, one core, stripes of
+  packets of 1201 bytes:
+
+  | | 300.04 | 300.05 |
+  |---|---|---|
+  | a stripe of 64 packets sent, with 28 repairs | 43 µs | 10.7 µs |
+  | a stripe of 256 sent, with 28 repairs | 176 µs | 33 µs |
+  | 1 lost packet rebuilt, of 64 / of 256 | 4.5 / 16.7 µs | 1.7 / 4.7 µs |
+  | 4 rebuilt, of 64 / of 256 | 19.5 / 67–88 µs | 6.0 / 12.7 µs |
+
+  The other kernels do as they did.
+
 ## 300.04 — 2026-12-20
 
 ### Added

@@ -5,6 +5,7 @@ package fec
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -113,6 +114,11 @@ func (e *Encoder) clock() time.Time {
 // (generation, index). The caller transmits the payload verbatim with this tag.
 func (e *Encoder) AddSource(payload []byte) (gen uint32, idx int) {
 	gen, idx = e.gen, len(e.cur)
+	if idx < cap(e.cur) {
+		e.cur = e.cur[:idx+1]
+		e.cur[idx] = append(e.cur[idx][:0], payload...)
+		return gen, idx
+	}
 	e.cur = append(e.cur, append([]byte(nil), payload...))
 	return gen, idx
 }
@@ -132,12 +138,7 @@ func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
 	}
 	E := symbolSize(e.cur)
 	if n > 0 {
-		tmp := make([]byte, E)
-		for r := 0; r < n; r++ {
-			m, c := encodeRepair(e.gen, r, e.cur, E, tmp, e.Mixed)
-			metas = append(metas, m)
-			coded = append(coded, c)
-		}
+		metas, coded = encodeRepairs(e.gen, 0, n, e.cur, E, e.Mixed)
 	}
 	if e.keepGens > 0 {
 		sg := sealedGen{gen: e.gen, src: e.cur, e: E, nextR: n, at: e.clock()}
@@ -172,13 +173,8 @@ func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]
 	if n <= 0 {
 		return nil, nil
 	}
-	tmp := make([]byte, sg.e)
-	for i := 0; i < n; i++ {
-		m, c := encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp, e.Mixed)
-		sg.nextR++
-		metas = append(metas, m)
-		coded = append(coded, c)
-	}
+	metas, coded = encodeRepairs(sg.gen, sg.nextR, n, sg.src, sg.e, e.Mixed)
+	sg.nextR += n
 	return metas, coded
 }
 
@@ -253,24 +249,36 @@ func repairSeed(gen uint32, r int) uint32 {
 	return uint32(z)
 }
 
-// encodeRepair builds repair r of a generation: a random linear combination of its
-// sources, each length-prefixed and zero-extended to E bytes. tmp is scratch space
-// of at least E bytes.
-func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte, mixed bool) (RepairMeta, []byte) {
+// encodeRepairs builds n repairs of a generation starting at index startR: each
+// is a random linear combination of its sources, length-prefixed and
+// zero-extended to E bytes.
+func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) ([]RepairMeta, [][]byte) {
 	k := len(src)
-	seed := repairSeed(gen, r)
-	c := make([]byte, E)
-	coeffs := coeffsFor(seed, k, mixed)
-	tmp = tmp[:E]
-	for i, s := range src {
-		for j := range tmp {
-			tmp[j] = 0
-		}
-		binary.BigEndian.PutUint16(tmp[0:symLenHdr], uint16(len(s)))
-		copy(tmp[symLenHdr:], s)
-		addMul(c, tmp, coeffs[i])
+	metas := make([]RepairMeta, n)
+	coded := make([][]byte, n)
+	buf := make([]byte, n*E)
+	var cbuf [64]byte
+	var coeffs []byte
+	if k <= len(cbuf) {
+		coeffs = cbuf[:k]
+	} else {
+		coeffs = make([]byte, k)
 	}
-	return RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}, c
+	for i := 0; i < n; i++ {
+		seed := repairSeed(gen, startR+i)
+		fillCoeffs(coeffs, seed, mixed)
+		c := buf[i*E : (i+1)*E : (i+1)*E]
+		for j, s := range src {
+			f := coeffs[j]
+			row := &gfMul[f]
+			c[0] ^= row[byte(len(s)>>8)]
+			c[1] ^= row[byte(len(s))]
+			addMul(c[symLenHdr:symLenHdr+len(s)], s, f)
+		}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		coded[i] = c
+	}
+	return metas, coded
 }
 
 // ---- Sizing protection for the tail ----------------------------------------
@@ -866,6 +874,38 @@ func (rg *retiredGen) take(idx int) bool {
 	return true
 }
 
+// invert returns the inverse of the square matrix a over GF(256), or nil
+// where it has none. a is left as it was.
+func invert(a [][]byte) [][]byte {
+	m := len(a)
+	w := make([][]byte, m) // a, and the identity beside it
+	for i := range w {
+		w[i] = make([]byte, 2*m)
+		copy(w[i], a[i])
+		w[i][m+i] = 1
+	}
+	for col := 0; col < m; col++ {
+		sel := col
+		for sel < m && w[sel][col] == 0 {
+			sel++
+		}
+		if sel == m {
+			return nil
+		}
+		w[col], w[sel] = w[sel], w[col]
+		scale(w[col], ginv(w[col][col]))
+		for i := range w {
+			if f := w[i][col]; i != col && f != 0 {
+				addMul(w[i], w[col], f)
+			}
+		}
+	}
+	for i := range w {
+		w[i] = w[i][m:]
+	}
+	return w
+}
+
 // rebuild returns the sources missing from have (nil where missing), by
 // index, or nil while the repairs do not determine them. It picks as many
 // independent repairs as sources are missing, takes the sources that arrived
@@ -882,7 +922,8 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		return nil
 	}
 	var picked []repairRow
-	var a [][]byte     // their coefficients at the missing columns
+	var rows [][]byte  // their coefficients
+	var a [][]byte     // the same at the missing columns
 	var basis [][]byte // the same, reduced to echelon form, to tell the independent ones
 	var lead []int
 	for _, rp := range reps {
@@ -912,7 +953,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		}
 		scale(red, ginv(red[col]))
 		basis, lead = append(basis, red), append(lead, col)
-		picked, a = append(picked, rp), append(a, row)
+		picked, rows, a = append(picked, rp), append(rows, c), append(a, row)
 		if len(picked) == m {
 			break
 		}
@@ -920,10 +961,110 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 	if len(picked) < m {
 		return nil
 	}
+	var b [][]byte
+	if k := best; k != nil && k.sum {
+		b = solveWide(have, picked, rows, a, e)
+	} else {
+		b = solveEach(have, picked, rows, a, e)
+	}
+	if b == nil {
+		return nil
+	}
+	out := make(map[int][]byte, m)
+	for t, i := range missing {
+		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
+		if symLenHdr+n > len(b[t]) {
+			return nil // corrupt (cannot happen with consistent peers)
+		}
+		out[i] = b[t][symLenHdr : symLenHdr+n]
+	}
+	return out
+}
+
+// solveWide solves for the missing sources with a kernel that adds many
+// sources at once (rebuild): the arrived sources taken out of every picked
+// repair at once, and the inverse of the missing sources' coefficients a
+// applied to what is left. rows are the repairs' coefficients. It returns the
+// missing symbols in the order of a's columns, or nil.
+//
+// The sources of the lengths the kernel is given (lengths) are taken out
+// where they are, a length at a time; any others are laid out first.
+func solveWide(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
+	m := len(picked)
+	rhs := make([][]byte, m)
+	for j, rp := range picked {
+		rhs[j] = wideBuf(e)
+		copy(rhs[j], rp.coded)
+	}
+	lens, rest := lengths(have, e)
+	for _, l := range lens {
+		sumBy(rhs, have, rows, wide(l+symLenHdr), l)
+	}
+	if rest {
+		var arrived [][]byte
+		cs := make([][]byte, m)
+		for i, p := range have {
+			if l := len(p); l == 0 || l <= e-symLenHdr && slices.Contains(lens, l) {
+				continue
+			}
+			arrived = append(arrived, p)
+			for j := range cs {
+				cs[j] = append(cs[j], rows[j][i])
+			}
+		}
+		pad := scratch(len(arrived) * wide(e))
+		defer pad.release()
+		addSum(rhs, layOut(pad.b, arrived, e), cs)
+	}
+	inv := invert(a)
+	if inv == nil {
+		return nil // cannot happen: the rows were picked independent
+	}
+	b := make([][]byte, m)
+	for t := range b {
+		b[t] = wideBuf(e)
+	}
+	addSum(b, rhs, inv)
+	return b
+}
+
+// lengths is the first four lengths of the sources, of symbols of e bytes,
+// for the kernel to add a length at a time where they are (sumBy), and
+// whether any source is of none of them. Empty sources add nothing and count
+// for neither.
+func lengths(src [][]byte, e int) (lens []int, rest bool) {
+	var seen [4]int
+	n := 0
+	for _, p := range src {
+		l := len(p)
+		if l == 0 || l > e-symLenHdr {
+			rest = rest || l > 0
+			continue
+		}
+		t := 0
+		for t < n && seen[t] != l {
+			t++
+		}
+		if t == n {
+			if n == len(seen) {
+				rest = true
+				continue
+			}
+			seen[n] = l
+			n++
+		}
+	}
+	return append([]int(nil), seen[:n]...), rest
+}
+
+// solveEach is solveWide a source at a time, with the arrived sources where
+// they are: each repair with each of them taken out, then elimination.
+func solveEach(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
+	m := len(picked)
 	b := make([][]byte, m)
 	var hdr [symLenHdr]byte
 	for j, rp := range picked {
-		c := coeffsFor(rp.seed, len(have), rp.mixed)
+		c := rows[j]
 		rhs := append([]byte(nil), rp.coded...)
 		for i, p := range have {
 			f := c[i]
@@ -954,13 +1095,5 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 			}
 		}
 	}
-	out := make(map[int][]byte, m)
-	for t, i := range missing {
-		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
-		if symLenHdr+n > len(b[t]) {
-			return nil // corrupt (cannot happen with consistent peers)
-		}
-		out[i] = b[t][symLenHdr : symLenHdr+n]
-	}
-	return out
+	return b
 }
