@@ -1,26 +1,17 @@
 name: Build
+run-name: Build ${{ inputs.commit || github.ref_name }} (${{ inputs.targets }})
 
 on:
-  # Register the workflow on the feature branch without changing main.
-  # Later builds can be dispatched with the CLI and --ref.
-  push:
-    branches: [feat/faketcp-android-forward]
-    paths: [.github/workflows/build.yml]
   workflow_dispatch:
     inputs:
-      platform:
-        description: Target platform (all builds every listed target)
-        type: choice
+      commit:
+        description: Branch, tag or full commit SHA (empty uses the selected branch)
+        type: string
+      targets:
+        description: Comma-separated targets, e.g. linux-amd64,linux-arm64, or all
+        type: string
         default: linux-amd64
-        options:
-          - linux-amd64
-          - linux-arm64
-          - windows-amd64
-          - darwin-amd64
-          - darwin-arm64
-          - freebsd-amd64
-          - freebsd-arm64
-          - all
+        required: true
 
 permissions:
   contents: read
@@ -30,22 +21,32 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
+      sha: ${{ steps.source.outputs.commit }}
     steps:
       - id: targets
         env:
-          PLATFORM: ${{ inputs.platform || 'linux-amd64' }}
+          TARGETS: ${{ inputs.targets }}
         run: |
           python3 - <<'PY'
-          import json, os
-          targets = ["linux-amd64", "linux-arm64", "windows-amd64", "darwin-amd64", "darwin-arm64", "freebsd-amd64", "freebsd-arm64"]
-          selected = os.environ["PLATFORM"]
-          if selected != "all":
-              if selected not in targets:
-                  raise SystemExit("unsupported platform")
-              targets = [selected]
+          import json, os, re
+          supported = ["linux-amd64", "linux-arm64", "windows-amd64", "darwin-amd64", "darwin-arm64", "freebsd-amd64", "freebsd-arm64"]
+          requested = os.environ["TARGETS"].strip()
+          targets = supported if requested == "all" else list(dict.fromkeys(re.split(r"[\s,]+", requested)))
+          if any(target not in supported for target in targets):
+              raise SystemExit("targets must be all or a list of: " + ", ".join(supported))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write("matrix=" + json.dumps({"platform": targets}) + "\n")
           PY
+      - uses: actions/checkout@v7
+        id: source
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Record source commit
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.commit }}
+        run: |
+          printf 'Source commit: `%s`\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: targets
@@ -54,15 +55,30 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.targets.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Build and package
+      # Keep the build here so older source commits need no new helper script.
+      - name: Build executables
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: bash deploy/build-release.sh "build-${GITHUB_SHA:0:12}" "${PLATFORM/-//}"
-      - uses: actions/upload-artifact@v4
+          SOURCE_SHA: ${{ needs.targets.outputs.sha }}
+        run: |
+          os=${PLATFORM%-*}
+          arch=${PLATFORM##*-}
+          ext=""
+          [ "$os" != windows ] || ext=.exe
+          mkdir -p dist
+          ldflags="-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=build-${SOURCE_SHA:0:12}"
+          for cmd in tsubasa-client tsubasa-server tsubasa-middle tsubasa-tun; do
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -trimpath -ldflags "$ldflags" -o "dist/$cmd-$PLATFORM$ext" "./cmd/$cmd"
+          done
+      - uses: actions/upload-artifact@v7
         with:
           name: tsubasa-${{ matrix.platform }}
           path: dist/*

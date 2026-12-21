@@ -21,32 +21,54 @@
 
 ## 2. 手动执行 GitHub Actions
 
-两个仓库均增加 `.github/workflows/build.yml`，名称为 **Build**。它只构建、
-打包并上传 artifact，不发布 Release、不部署服务，也不修改主分支。
+两个仓库的 `.github/workflows/build.yml` 名称均为 **Build**。它现在只通过
+`workflow_dispatch` 手动运行，不发布 Release、不部署，也不再因推送工作流文件
+自动构建。默认分支为 `feat/faketcp-android-forward`。
 
-### 分支首次注册
+### 网页操作
 
-GitHub 的网页“Run workflow”按钮受默认分支上的工作流注册影响。因此本分支
-只在该工作流文件推送到 `feat/faketcp-android-forward` 时自动构建一次
-Linux amd64，以登记工作流。普通代码提交不触发这个构建工作流。
-之后可用 CLI 指定本分支手动运行；若网页未列出按钮，可在审查后把工作流
-合入默认分支，再通过网页选择本功能分支。无需把仓库的默认分支改掉。
+进入对应 fork 的 **Actions → Build → Run workflow**，工作流分支选择
+`feat/faketcp-android-forward`，填写以下输入后执行：
+
+| 输入 | 可选值与含义 |
+| --- | --- |
+| `commit` | 要编译的完整 commit SHA、tag 或分支名。留空使用所选工作流分支在本次运行时的提交。准备任务把它解析为完整 SHA，所有平台均构建该 SHA，运行摘要会显示它。 |
+| `targets` | 用逗号或空白分隔多个目标，例如 `linux-amd64,linux-arm64`；重复项去重。`all` 构建全部目标。 |
+| `gui` | 仅客户端，默认 `false`。`true` 时目标列表必须包含 `windows-amd64`，并额外生成现有 Flutter 面板的运行包。Android 只生成 CLI，不生成 APK。 |
+
+两端共有目标：`linux-amd64`、`linux-arm64`、`windows-amd64`、`darwin-amd64`、
+`darwin-arm64`、`freebsd-amd64`、`freebsd-arm64`。客户端另有 `android-arm64`。
+GitHub 输入框不提供原生多选列表，因此 `targets` 使用上述文本列表。
+
+工作流逻辑来自所选工作流分支；`commit` 单独选择源码版本。即使该历史提交没有
+新版 Build 工作流，也使用当前工作流中的构建命令编译它。旧源码自身不支持的平台
+仍可能编译失败。yamabiko 构建使用所选提交的 `go.mod`，因此要验证蜂窝修复，
+应选择包含本次核心依赖更新的客户端提交。
+
+### GitHub CLI
 
 若 fork 的 Actions 被禁用，先在仓库 **Actions** 页面启用。
 本地 GitHub CLI 需要先通过 `gh auth login` 登录有仓库写权限的账户。
 
 ```sh
-# 服务端：Linux x86-64；ARM64服务器改为 linux-arm64。
+# 服务端：一次构建 Linux x86-64 与 ARM64，源码使用默认分支最新提交。
 gh workflow run build.yml -R astrivin/tsubasa \
-  --ref feat/faketcp-android-forward -f platform=linux-amd64
+  --ref feat/faketcp-android-forward -f targets=linux-amd64,linux-arm64
 
-# 客户端：Android arm64，纯命令行。
-gh workflow run build.yml -R astrivin/yamabiko \
-  --ref feat/faketcp-android-forward -f platform=android-arm64 -f gui=false
+# 指定准确的历史源码提交；将 COMMIT_SHA 替换为完整提交号。
+gh workflow run build.yml -R astrivin/tsubasa \
+  --ref feat/faketcp-android-forward -f commit=COMMIT_SHA \
+  -f targets=linux-amd64,linux-arm64
 
-# Windows x86-64客户端，包含已有的Flutter桌面面板。
+# 客户端：Android arm64 和 Linux x86-64，纯命令行。
 gh workflow run build.yml -R astrivin/yamabiko \
-  --ref feat/faketcp-android-forward -f platform=windows-amd64 -f gui=true
+  --ref feat/faketcp-android-forward \
+  -f targets=android-arm64,linux-amd64 -f gui=false
+
+# 同时构建 Windows GUI 与 Android CLI。
+gh workflow run build.yml -R astrivin/yamabiko \
+  --ref feat/faketcp-android-forward \
+  -f targets=windows-amd64,android-arm64 -f gui=true
 
 # 查询运行编号，然后等待、下载对应产物。
 gh run list -R astrivin/tsubasa --workflow build.yml --branch feat/faketcp-android-forward
@@ -55,30 +77,34 @@ gh run download RUN_ID -R astrivin/tsubasa -n tsubasa-linux-amd64 --dir server-b
 
 gh run list -R astrivin/yamabiko --workflow build.yml --branch feat/faketcp-android-forward
 gh run watch RUN_ID -R astrivin/yamabiko
-gh run download RUN_ID -R astrivin/yamabiko -n yamabiko-android-arm64-cli --dir android-build
+gh run download RUN_ID -R astrivin/yamabiko -n yamabiko-android-arm64 --dir android-build
 ```
 
-把 `RUN_ID` 替换为相应仓库的实际运行编号。下载目录中有压缩包及
-`SHA256SUMS-build-<提交前12位>`，可在该目录执行 `sha256sum -c SHA256SUMS-build-*`。
+把 `RUN_ID` 替换为实际运行编号。CLI artifact 仅包含可执行文件；GitHub 网页下载
+提供 ZIP 容器，`gh run download` 会自动解开。没有额外 tar.gz、配置、文档或
+校验清单。文件名按平台命名，例如：
 
-解开服务端包后，后续安装命令从解包目录运行（其中同时包含二进制及 `deploy/`）：
+- 服务端 artifact `tsubasa-linux-amd64`：`tsubasa-client-linux-amd64`、
+  `tsubasa-server-linux-amd64`、`tsubasa-middle-linux-amd64`、`tsubasa-tun-linux-amd64`。
+- 客户端 artifact `yamabiko-android-arm64`：`yamabiko-android-arm64`。
+- Windows CLI artifact `yamabiko-windows-amd64`：`yamabiko-windows-amd64.exe`。
+
+GUI 额外 artifact `yamabiko-windows-amd64-gui` 只包含运行所需的 `yamabiko.exe`、
+`yamabiko_gui.exe`、DLL 和 `data`；Flutter 无法只靠一个裸 EXE 运行。
+下载并解压整个 GUI 包，保持这些文件的相对位置。它不附带文档或示例配置。
+
+下载 ZIP 不保留 Unix 执行位，Linux/Android 使用前执行 `chmod +x`。服务端可以
+先按下列命令恢复教程后续使用的命令名（也可以在 `install` 时直接指定平台文件）：
 
 ```sh
 cd server-build
-sha256sum -c SHA256SUMS-build-*
-tar -xzf tsubasa-build-*-linux-amd64.tar.gz
-cd tsubasa-build-*-linux-amd64
+chmod +x tsubasa-*-linux-amd64
+cp tsubasa-tun-linux-amd64 tsubasa-tun
 ```
 
-需要在远程服务器部署时，先把该压缩包传到服务器，再在服务器解包。
-
-| 输入 | 可选值与含义 |
-| --- | --- |
-| `platform` | 两端共有 `linux-amd64`、`linux-arm64`、`windows-amd64`、`darwin-amd64`、`darwin-arm64`、`freebsd-amd64`、`freebsd-arm64`；客户端额外有 `android-arm64`。`all` 构建该仓库列出的全部目标。 |
-| `gui` | 仅客户端，默认 `false`。`true` 需要选择 `windows-amd64` 或 `all`；现有仓库只有经过构建支持的Windows桌面runner。Android只生成CLI，不生成APK。 |
-
-平台能够构建不代表平台支持所有传输：FakeTCP服务端面向Linux；Windows客户端
-保留原有WinDivert IPv4支持；macOS/FreeBSD产物继续使用其已有传输能力。
+远程部署时把对应二进制传到服务器；配置和 systemd unit 从本仓库另行获取。
+平台能够构建不代表支持所有传输：FakeTCP 服务端面向 Linux；Windows 客户端
+保留 WinDivert IPv4；macOS/FreeBSD 保持其已有传输能力。
 
 ### 本地构建
 
@@ -99,7 +125,7 @@ go build -trimpath -o yamabiko ./cmd/yamabiko
 CGO_ENABLED=0 GOOS=android GOARCH=arm64 \
   go build -trimpath -o yamabiko-android-arm64 ./cmd/yamabiko
 
-# 与Action使用同一个打包脚本。
+# 可选：原有完整发布打包脚本，包含文档与许可证；不用于上述精简 Build Action。
 WITH_GUI=0 bash deploy/build-release.sh local android/arm64
 WITH_GUI=0 bash deploy/build-release.sh local windows/amd64
 ```
@@ -161,7 +187,8 @@ export TSUBASA_PASSWORD='替换为服务端与客户端相同的长随机密码'
 
 ### systemd
 
-可直接复用仓库的 `deploy/systemd/tsubasa-tun.service`：
+可直接复用仓库的 `deploy/systemd/tsubasa-tun.service`。精简 Action 不再附带该文件，
+先从对应源码版本取得 unit，在仓库根目录执行：
 
 ```sh
 sudo install -m 644 deploy/systemd/tsubasa-tun.service /etc/systemd/system/
@@ -382,9 +409,8 @@ FakeTCP自动扣除TCP相对UDP多出的12字节，因此外层包满足：
 Android推荐使用arm64 CLI的SOCKS或纯转发模式，不需要VPN GUI、TUN、修改系统DNS。
 
 ```sh
-# 从上面gh下载使用的目录运行；Action包内可执行文件名是yamabiko。
-tar -xzf android-build/yamabiko-build-*-android-arm64.tar.gz -C android-build
-adb push android-build/yamabiko-build-*-android-arm64/yamabiko /data/local/tmp/yamabiko
+# gh run download 已解开 artifact；也可以自行解开网页下载的 ZIP。
+adb push android-build/yamabiko-android-arm64 /data/local/tmp/yamabiko
 adb push yamabiko.toml /data/local/tmp/yamabiko.toml
 adb shell
 su
@@ -395,7 +421,7 @@ export TSUBASA_PASSWORD='与服务端相同的密码'
 ```
 
 如果使用前文的本地 `go build -o yamabiko-android-arm64`，则把第一条 `adb push`
-的源路径改为 `yamabiko-android-arm64`，不需要解包。
+的源路径改为 `yamabiko-android-arm64`。
 
 也可在root shell中直接下载并解包Action产物。确保该shell的PATH可找到设备的
 `iptables` / `ip6tables` 或 `nft`。root身份本身不保证SELinux、容器策略和内核
@@ -405,6 +431,29 @@ export TSUBASA_PASSWORD='与服务端相同的密码'
 WSL2使用Linux构建，在具备raw socket和防火墙权限的Linux环境中启动相同配置。
 优先SOCKS/转发模式。WSL1不是完整Linux内核，不能作同等保证。
 Android/WSL的完整系统TUN/DNS接管没有在本次新增范围内；现有TUN功能保持原样。
+
+### Android 蜂窝网络的校验和兼容
+
+Wi-Fi 正常、蜂窝或 Wi-Fi 切蜂窝后握手超时的一类已定位原因，是部分 modem 路径
+把 TCP checksum 保留为伪首部累加种子。诊断中的 `PACKET_AUXDATA.tp_status=9`
+包含 `TP_STATUS_CSUMNOTREADY`；这种原始字节不能按已完成 TCP checksum 验证。
+
+本分支在 Linux/Android 接收入口保留普通严格解析，仅当结构检查通过、完整
+checksum 失败、字段恰好等于当前伪首部种子时补全校验和，再交原有 Endpoint。
+不需要新增配置，不需要关闭 GRO/GSO/TSO，也不改变发包方式、防火墙或 MTU。
+Windows 路径保持原校验行为。
+
+这是针对已观测种子形式的兼容识别。现有 IP raw socket 不暴露 `PACKET_AUXDATA`，
+因此代码没有直接获得 `tp_status`，也不能仅凭种子证明该包负载完整性。
+未匹配种子的普通坏 checksum 仍被拒绝。详细取舍及回归记录见
+[cellular-faketcp-validation.md](cellular-faketcp-validation.md)。
+
+更新 Android 客户端时，必须使用本次依赖更新后的 yamabiko 提交；仅合并上游的
+`require` 版本不会改变固定 fork 的 `replace`。建议服务端也使用同步后的版本，
+以获得握手 ACK 校验和 Reset 后同端点立即重连的修复。协议及现有配置无需迁移。
+
+可分别验证蜂窝冷启动、Wi-Fi → 蜂窝、蜂窝 → Wi-Fi，并在相同配置下检查 SOCKS
+与 TCP 转发。设备实测结果应与源码回归测试、交叉编译结果分开记录。
 
 ## 10. 防火墙检查与排障
 

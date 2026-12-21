@@ -1,5 +1,9 @@
 # FakeTCP changes: design and validation
 
+This records the initial implementation and its original packaging. The current
+cellular fix, upstream merges and revised manual build workflow are recorded in
+[cellular-faketcp-validation.md](cellular-faketcp-validation.md).
+
 This work starts from `astrivin/tsubasa` main at
 `ceb8c995f8ca15512882432b69fe1b88aa65be84` and `astrivin/yamabiko` main at
 `7cd82a36387d7461ee9e70f83fcc2c2189bdebc4`. Both feature branches are named
@@ -177,7 +181,8 @@ They have been compiled but were not executed here. Public IPv6 routing,
 actual conntrack behavior, Android devices, WSL2 and the Windows GUI runtime
 must not be represented as tested by the unit tests or cross-builds.
 
-The workflows only build artifacts. Their first workflow-file push on the
-feature branch registers them; later manual dispatch selects the branch and
-platform. The GUI choice packages the existing Windows amd64 Flutter runner;
-it does not add new desktop or Android GUI implementations.
+At this initial revision, a workflow-file push registered the build workflow on
+the feature branch. The current workflow is manual-only and selects a source
+commit and multiple targets; see the follow-up record linked above. The GUI
+choice uses the existing Windows amd64 Flutter runner and does not add a new
+desktop or Android GUI implementation.

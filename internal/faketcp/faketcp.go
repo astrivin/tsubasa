@@ -191,7 +191,7 @@ func checksum(b []byte) uint16 {
 // (so parse can verify by passing the segment with its checksum in place and nil
 // payload-append — the payload is contiguous in tcp here).
 func tcpChecksum(src, dst netip.Addr, tcp, payload []byte) uint16 {
-	var sum uint32
+	sum := tcpPseudoSum(src, dst, len(tcp)+len(payload))
 	add := func(b []byte) {
 		for i := 0; i+1 < len(b); i += 2 {
 			sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
@@ -200,20 +200,6 @@ func tcpChecksum(src, dst netip.Addr, tcp, payload []byte) uint16 {
 			sum += uint32(b[len(b)-1]) << 8
 		}
 	}
-	tcpLen := len(tcp)
-	if len(payload) > 0 { // building: tcp is header only, payload separate
-		tcpLen = len(tcp) + len(payload)
-	}
-	if src.Is4() {
-		s, d := src.As4(), dst.As4()
-		add(s[:])
-		add(d[:])
-	} else {
-		s, d := src.As16(), dst.As16()
-		add(s[:])
-		add(d[:])
-	}
-	sum += uint32(tcpLen) + 6
 	if len(payload) > 0 {
 		// building: checksum field in tcp[16:18] is currently 0
 		add(tcp)
@@ -225,4 +211,17 @@ func tcpChecksum(src, dst netip.Addr, tcp, payload []byte) uint16 {
 		sum = (sum & 0xFFFF) + (sum >> 16)
 	}
 	return ^uint16(sum)
+}
+
+func tcpPseudoSum(src, dst netip.Addr, tcpLen int) uint32 {
+	s, d := src.As16(), dst.As16()
+	start := 0
+	if src.Is4() {
+		start = 12
+	}
+	sum := uint32(tcpLen) + 6
+	for i := start; i < len(s); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(s[i:i+2])) + uint32(binary.BigEndian.Uint16(d[i:i+2]))
+	}
+	return sum
 }

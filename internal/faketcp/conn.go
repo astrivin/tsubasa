@@ -137,6 +137,9 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 
 	case !e.isServer && e.st == stateSynSent && s.flags&flagSYN != 0 && s.flags&flagACK != 0:
 		// SYN-ACK: complete the handshake with an ACK.
+		if s.ack != e.synSeq+1 {
+			return nil, nil
+		}
 		e.peer = parseOffer(s.options)
 		e.rcvSeq = s.seq + 1
 		e.sndSeq = e.synSeq + 1 // our SYN consumed one
@@ -146,7 +149,7 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 
 	// Established (or the final ACK that establishes the server). Accept data and
 	// advance our ACK; ignore pure ACKs/keepalives.
-	if e.isServer && e.st == stateSynRcvd && s.flags&flagACK != 0 {
+	if e.isServer && e.st == stateSynRcvd && s.flags&flagACK != 0 && s.ack == e.synSeq+1 {
 		e.st = stateEstab
 	}
 	if e.st != stateEstab {

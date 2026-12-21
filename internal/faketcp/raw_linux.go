@@ -209,6 +209,30 @@ func (s *rawSock) readLoop() {
 	}
 }
 
+// Some Android modem paths deliver CHECKSUM_PARTIAL packets with only the
+// pseudo-header sum in the TCP checksum field. AF_INET{,6} raw sockets do not
+// expose PACKET_AUXDATA, so accept that exact seed at the receive boundary and
+// complete it before Endpoint parses the packet again. Seed matching is not
+// payload validation; other invalid checksums still fail the strict parser.
+// Called only after parsePacket has checked the lengths and returned errChecksum.
+func completePartialChecksum(pkt []byte, s segment) bool {
+	ihl := int(pkt[0]&15) * 4
+	if s.srcIP.Is6() {
+		ihl = ipv6HdrLen
+	}
+	tcp := pkt[ihl : ihl+tcpHdrLen+len(s.options)+len(s.payload)]
+	sum := tcpPseudoSum(s.srcIP, s.dstIP, len(tcp))
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	if binary.BigEndian.Uint16(tcp[16:18]) != uint16(sum) {
+		return false
+	}
+	binary.BigEndian.PutUint16(tcp[16:18], 0)
+	binary.BigEndian.PutUint16(tcp[16:18], tcpChecksum(s.srcIP, s.dstIP, tcp, nil))
+	return true
+}
+
 // Linux raw IPv6 reads start at TCP. Reconstruct only the fixed header used by
 // the portable parser, retaining the exact local destination from pktinfo.
 func ipv6Header(buf []byte, n int, from unix.Sockaddr, oob []byte) bool {
@@ -400,6 +424,18 @@ func (l *Listener) onPacket(src netip.AddrPort, dstIP netip.Addr, raw []byte) {
 	ep := tp.ep
 	l.mu.Unlock()
 	send, deliver := ep.OnPacket(raw)
+	ep.mu.Lock()
+	closed := ep.st == stateClosed
+	ep.mu.Unlock()
+	if closed {
+		// The kernel or a NAT can reuse this port immediately after a reset.
+		// A new SYN must pass admission and get its own handshake state.
+		l.mu.Lock()
+		if l.peers[src] == tp {
+			delete(l.peers, src)
+		}
+		l.mu.Unlock()
+	}
 	dip := src.Addr()
 	for _, p := range send {
 		_ = l.s.send(p, dip)

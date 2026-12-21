@@ -180,6 +180,9 @@ func (s *rawSock) readLoop() {
 	}
 }
 
+// Keep WinDivert's receive checksum validation unchanged.
+func completePartialChecksum([]byte, segment) bool { return false }
+
 // send puts a whole IPv4+TCP packet on the outbound path; the system routes it
 // by its destination.
 func (s *rawSock) send(pkt []byte, _ netip.Addr) error {

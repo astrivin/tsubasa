@@ -30,6 +30,9 @@ func (s *rawSock) start() { go s.readLoop() }
 // take hands a received packet addressed to one of our ports to onPkt.
 func (s *rawSock) take(pkt []byte) {
 	seg, err := parsePacket(pkt)
+	if err == errChecksum && completePartialChecksum(pkt, seg) {
+		err = nil
+	}
 	if err != nil || !s.ports.has(seg.dstPort) || (!s.localIP.IsUnspecified() && seg.dstIP != s.localIP) {
 		return
 	}
