@@ -143,6 +143,9 @@ type Config struct {
 	// stream connections (rateLine). What goes as packets is not held to it.
 	// 0: no bound.
 	MaxRate int64
+	// Client stream targets in bits per second, per connection shared
+	// by all its streams. Each zero direction uses automatic pacing.
+	UploadRate, DownloadRate int64
 	// ClientToClient, on a VPN server of several clients over one TUN, hands a
 	// packet from one client for another's inner address to that client, and
 	// lets a stream be opened to one. Off, such a packet is dropped and such a

@@ -30,6 +30,7 @@ import (
 //	TALLY   = 0x0D | ... (tally.go)
 //	WINDOWS = 0x0E | stream uv | conn uv
 //	GONE    = 0x0F
+//	STREAM_RATE = 0x10 | bits-per-second uv (first client packet only)
 //
 // (uv: an unsigned varint.) below is how far under pn the sender's watermark
 // is: the first packet of the oldest stripe it still keeps (stripe.go).
@@ -47,6 +48,8 @@ const (
 	fTally    = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
 	fWindows  = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
 	fGone     = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
+
+	fStreamRate = 0x10
 
 	flagFIN = 0x01
 )
@@ -195,7 +198,7 @@ func parsePacketInto(p []byte, scratch []frame) (pn, below uint64, frames []fram
 		if r.err != nil || n > uint64(len(r.b)) {
 			return 0, 0, nil, errShort
 		}
-		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true); err != nil {
+		if out, err = parseFrames(&reader{b: r.b[:n]}, out, 0); err != nil {
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
@@ -210,7 +213,7 @@ func parsePacketInto(p []byte, scratch []frame) (pn, below uint64, frames []fram
 	if r.err != nil || pn == 0 {
 		return 0, 0, nil, errShort
 	}
-	if out, err = parseFrames(r, out, false); err != nil {
+	if out, err = parseFrames(r, out, pn); err != nil {
 		return 0, 0, nil, err
 	}
 	if len(out) == 0 {
@@ -247,7 +250,9 @@ func isReport(typ byte) bool { return typ == fTally || typ == fSeen || typ == fG
 
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
-func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
+func parseFrames(r *reader, out []frame, pn uint64) ([]frame, error) {
+	reports := pn == 0
+	start := len(out)
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
 		if isReport(f.typ) != reports {
@@ -264,6 +269,11 @@ func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
 				return nil, errShort
 			}
 			f.data = r.bytes(int(n))
+		case fStreamRate:
+			f.max = r.uv()
+			if pn != 1 || len(out) != start || f.max == 0 || f.max > MaxFixedRate {
+				return nil, errors.New("stream: invalid rate request")
+			}
 		case fMaxData, fWindows:
 			f.id = r.uv()
 			f.max = r.uv()

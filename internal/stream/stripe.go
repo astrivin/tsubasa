@@ -452,6 +452,9 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 // stripeSize is how many packets a stripe is closed at: those of a round
 // trip at the rate the path carries, within stripeMin and stripeMax.
 func (c *Conn) stripeSize() int {
+	if c.cc == nil {
+		return min(max(c.fixed.bdp/c.fixed.mss, stripeMin), stripeMax)
+	}
 	return min(max(c.cc.bdp()/c.cc.mss, stripeMin), stripeMax)
 }
 
@@ -554,7 +557,7 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 			srcs = s.fly
 		}
 		p := c.sizing().sized(s.tail || s.size <= small)
-		if s.aim < sure && c.cc.fateRuns > 0 {
+		if s.aim < sure && c.cc != nil && c.cc.fateRuns > 0 {
 			// As likely as not, the repairs the path's loss will make
 			// necessary: the loss the path has whatever is sent, as the rate
 			// control tells it from what its own probing overflows. Sized by

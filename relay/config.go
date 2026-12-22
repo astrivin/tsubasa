@@ -10,6 +10,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/internal/fec"
 	"github.com/AFK-in-RL/tsubasa/internal/frame"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
+	"github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
@@ -40,6 +41,9 @@ func (c Config) Validate() error {
 	}
 	if c.Paths < 0 || c.Paths > crypto.MaxPaths {
 		return fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)
+	}
+	if c.UploadRate < 0 || c.UploadRate > stream.MaxFixedRate || c.DownloadRate < 0 || c.DownloadRate > stream.MaxFixedRate {
+		return fmt.Errorf("relay config: stream bandwidth must be within 0..%d bit/s", stream.MaxFixedRate)
 	}
 	if err := validateStreamAllow(c.StreamAllow); err != nil {
 		return err

@@ -355,25 +355,27 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 			sample = time.Microsecond
 		}
 		c.updateRTT(sample, time.Duration(t.delay)*time.Microsecond)
-		c.crRTT(sample)
-		rs.rtt = c.latestRTT
-		if c.minRTT > 0 && c.latestRTT > 8*c.minRTT+20*time.Millisecond {
-			c.note("rtt sample %v for pn %d (held %dus, min %v)", c.latestRTT, t.largest, t.delay, c.minRTT)
+		if c.cc != nil {
+			c.crRTT(sample)
+			rs.rtt = c.latestRTT
+			if c.minRTT > 0 && c.latestRTT > 8*c.minRTT+20*time.Millisecond {
+				c.note("rtt sample %v for pn %d (held %dus, min %v)", c.latestRTT, t.largest, t.delay, c.minRTT)
+			}
+			c.firstSentAt = p.at
+			interval := p.at.Sub(p.firstSentAt)
+			if ack := now.Sub(p.deliveredAt); ack > interval {
+				interval = ack
+			}
+			floor := c.minRTT
+			if floor <= 0 {
+				floor = time.Millisecond
+			}
+			if interval >= floor/2 && interval > 0 && c.delivered > p.delivered {
+				rs.rate = float64(c.delivered-p.delivered) / interval.Seconds()
+			}
+			rs.priorDelivered = p.delivered
+			rs.appLimited = p.appLimited
 		}
-		c.firstSentAt = p.at
-		interval := p.at.Sub(p.firstSentAt)
-		if ack := now.Sub(p.deliveredAt); ack > interval {
-			interval = ack
-		}
-		floor := c.minRTT
-		if floor <= 0 {
-			floor = time.Millisecond
-		}
-		if interval >= floor/2 && interval > 0 && c.delivered > p.delivered {
-			rs.rate = float64(c.delivered-p.delivered) / interval.Seconds()
-		}
-		rs.priorDelivered = p.delivered
-		rs.appLimited = p.appLimited
 	}
 	if c.appLimitedUntil > 0 && c.delivered > c.appLimitedUntil {
 		c.appLimitedUntil = 0
@@ -381,7 +383,7 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 	c.settle(t, &was)
 	c.inflight = max(c.listed-int(t.ahead), 0)
 	c.stripesHeld(t, now)
-	if t.bytes > was.bytes || t.settled > was.settled {
+	if c.cc != nil && (t.bytes > was.bytes || t.settled > was.settled) {
 		before := c.cc.bw.get()
 		c.cc.onAck(now, c.delivered, rs, c.inflight)
 		if after := c.cc.bw.get(); after < before/2 {
@@ -410,13 +412,15 @@ func (c *Conn) settle(t *tally, was *farState) {
 	if n == 0 {
 		return
 	}
-	arrived := float64(t.bytes-t.ahead) - float64(was.bytes-was.ahead)
-	share := min(max(arrived/float64(sent), 0), 1)
-	for _, p := range c.unacked[:n] {
-		got := float64(p.size) * share
-		c.cc.fateOf(p.phase, got, float64(p.size)-got)
-		c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
-		c.crFate(p, got, float64(p.size)-got)
+	if c.cc != nil {
+		arrived := float64(t.bytes-t.ahead) - float64(was.bytes-was.ahead)
+		share := min(max(arrived/float64(sent), 0), 1)
+		for _, p := range c.unacked[:n] {
+			got := float64(p.size) * share
+			c.cc.fateOf(p.phase, got, float64(p.size)-got)
+			c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
+			c.crFate(p, got, float64(p.size)-got)
+		}
 	}
 	c.loss.fates(n, int(min(missing, int64(n))))
 	c.unacked = c.unacked[n:]

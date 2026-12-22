@@ -138,11 +138,18 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
 - **Carries TCP as streams instead of packets** (`-streams` on the VPN
   server). TCP inside a tunnel puts one retransmitting layer on top of
   another. With streams, a connection ends at the client, crosses the tunnel
-  as a reliable stream paced by the rate the path was measured to carry, and
+  as a reliable stream paced automatically by default, and
   is opened again by the server. In a controlled test at 7.5 % loss each way,
   with error correction on in both cases, that took a download through
-  yamabiko from about 10 to about 32 Mbit/s. Told the speed the host's port
-  is sold at (`-max-rate 100M`), it never sends above it.
+  yamabiko from about 10 to about 32 Mbit/s.
+- **Optional fixed stream rates.** A client can set upload and download
+  targets independently with `[bandwidth]` in yamabiko. Upgrade both ends
+  before setting a fixed download rate. A server running `-streams` accepts
+  the client's target without additional settings. The optional server
+  `-max-rate 100M` shares a 100 Mbit/s limit across all clients' streams
+  in both automatic and fixed modes. It is unset by default. Repairs use
+  the same pacing budget as data. Choose a sustainable rate because fixed
+  mode does not reduce its target in response to congestion.
 - **Relays through other hosts.** `tsubasa-middle` passes a session on to the
   next hop. Each hop repairs its own loss, and the client sees how every hop
   is doing. A VPN client can keep its session with the server through the

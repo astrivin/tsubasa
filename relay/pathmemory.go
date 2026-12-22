@@ -137,6 +137,9 @@ func (s *Server) watchPath(key *serverKey, a netip.Addr, level int, conn *rstrea
 	defer t.Stop()
 	for {
 		st := conn.Stats()
+		if st.Mode == "fixed" {
+			return // the client's request says nothing about the path's capacity
+		}
 		if level >= 0 && st.Resume != "" && st.Resume != "waiting" && st.Resume != "jumped" {
 			if st.Resume == "retreated" {
 				s.forgetPath(key, a, level)

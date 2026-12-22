@@ -6,9 +6,9 @@
 // connection to where it was going, so that the long, lossy part of the way is
 // covered by this layer instead of by the end-to-end TCP. That matters because
 // a TCP sender halves its rate at every loss it sees and is clocked by the
-// other end's acknowledgements; here the rate comes from bbr, which a path
-// that drops at random does not slow, and what is lost is rebuilt at the far
-// end from repair symbols rather than sent again (stripe.go).
+// other end's acknowledgements. Here the sender can use BBR or a fixed
+// pacing target. The far end rebuilds lost packets from repair symbols
+// (stripe.go).
 //
 // What became of the packets sent, the receiver says: its reports are the
 // state of its account, not a list of what arrived (tally.go). The round-trip
@@ -63,6 +63,9 @@ type Config struct {
 	// says when the next may go at the earliest: a bound on the rate, which
 	// other connections may share, kept whatever the rate control would send.
 	Reserve func(n int) time.Time
+	// Client targets in bits per second. Zero keeps automatic control in
+	// that direction. The server learns its target in packet one.
+	UploadRate, DownloadRate int64
 	// Arrived, when set, is the count the tunnel below has of the peer's
 	// packets: how many arrived, of how many the peer had sent by the highest
 	// of them. A connection that has counted few of its own yet tells the far
@@ -188,7 +191,8 @@ type Conn struct {
 	deliveredAt     time.Time
 	firstSentAt     time.Time
 	appLimitedUntil uint64
-	cc              *bbr
+	cc              *bbr // nil when fixed controls this direction
+	fixed           fixedRate
 	nextSend        time.Time
 
 	elicitedNoAk int
@@ -366,9 +370,13 @@ func newConn(cfg Config) *Conn {
 	if mss < 1200 {
 		mss = 1200 // not known yet: a typical path's
 	}
-	c.cc = newBBR(mss)
+	if cfg.Client && cfg.UploadRate > 0 {
+		c.useFixed(cfg.UploadRate, mss)
+	} else {
+		c.cc = newBBR(mss)
+		c.crStart(cfg.Resume)
+	}
 	c.ackThresh, c.ackDelay = ackEvery, cfg.MaxAckDelay
-	c.crStart(cfg.Resume)
 	return c
 }
 
@@ -444,9 +452,13 @@ func (c *Conn) dump(now time.Time) string {
 			fmt.Fprintf(&b, "  | %s\n", c.trace[i%len(c.trace)])
 		}
 	}
-	fmt.Fprintf(&b, "bbr round %d filled %v app-limited until %d (delivered %d)\n", c.cc.round, c.cc.filled, c.appLimitedUntil, c.delivered)
-	fmt.Fprintf(&b, "pn %d inflight %d cwnd %d unacked %d srtt %v minrtt %v pto#%d probes %d ping %v bbr %d bw %.0f nextSend %v lastRecv %v ago lossTime %v ackDue %v ctrl %d conn sent %d/%d recv %d/%d",
-		c.pn, c.inflight, c.cc.cwnd(), len(c.unacked), c.srtt, c.minRTT, c.ptoCount, c.probesDue, c.pingDue, c.cc.mode, c.cc.bw.get(),
+	mode, bw := "fixed", c.fixed.rate
+	if c.cc != nil {
+		mode, bw = c.cc.mode.String(), c.cc.bw.get()
+		fmt.Fprintf(&b, "bbr round %d filled %v app-limited until %d (delivered %d)\n", c.cc.round, c.cc.filled, c.appLimitedUntil, c.delivered)
+	}
+	fmt.Fprintf(&b, "pn %d inflight %d cwnd %d unacked %d srtt %v minrtt %v pto#%d probes %d ping %v mode %s bw %.0f nextSend %v lastRecv %v ago lossTime %v ackDue %v ctrl %d conn sent %d/%d recv %d/%d",
+		c.pn, c.inflight, c.cwnd(), len(c.unacked), c.srtt, c.minRTT, c.ptoCount, c.probesDue, c.pingDue, mode, bw,
 		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
 	fmt.Fprintf(&b, "\nstripes %d not whole, %d being sent repairs, loss %.3f | receiving from %d: %d packets tracked, %d bytes kept, %d stripes known",
 		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.slots), c.store.held, len(c.sets))
@@ -508,7 +520,7 @@ func (c *Conn) Accept(ctx context.Context) (*Stream, error) {
 // Stats is a snapshot of the connection's estimates.
 type Stats struct {
 	SRTT, MinRTT time.Duration
-	Bandwidth    float64 // bytes per second
+	Bandwidth    float64 // measured bytes per second, zero in fixed mode
 	Cwnd         int
 	Inflight     int
 	Streams      int
@@ -546,7 +558,7 @@ type Stats struct {
 	Turns   [3]uint64
 	Flushes uint64
 	// Mode is the rate control's state ("startup", "drain", "probe-bw",
-	// "probe-rtt"); PacingRate what it sends at now, bytes per second, the
+	// "probe-rtt", "fixed"); PacingRate what it sends at now, bytes per second, the
 	// loss it makes up for included; LossFactor that share; LossBelow and
 	// LossAt the loss of packets sent below the estimated rate and at it;
 	// Overdriven that the second is markedly the higher.
@@ -556,7 +568,7 @@ type Stats struct {
 	LossBelow, LossAt float64
 	Overdriven        bool
 	Knee              float64       // bytes per second: the rate held as the path's knee, 0 for none
-	PathRTT           time.Duration // the shortest round trip the rate control goes by: the path's, with no queue on it
+	PathRTT           time.Duration // RTT used for the flight window
 	// PacketLoss is the share of packets lost lately, whatever lost them.
 	PacketLoss float64
 	// Resume says what became of Config.Resume: "" (there was none),
@@ -574,20 +586,26 @@ func (c *Conn) Stats() Stats {
 
 // publish refreshes what Stats returns; the loop calls it.
 func (c *Conn) publish() {
-	st := Stats{SRTT: c.srtt, MinRTT: c.minRTT, Bandwidth: c.cc.bw.get(), Cwnd: c.cc.cwnd(), Inflight: c.inflight,
+	st := Stats{SRTT: c.srtt, MinRTT: c.minRTT, Cwnd: c.cwnd(), Inflight: c.inflight,
 		Repairs: c.repairsSent, Repaired: c.repaired, Rebuilt: c.rebuilt,
 		RepairsIn: c.repairsIn, RepairsLate: c.repairsLate, RepairsOver: c.repairsOver,
 		Stripes: c.stripesClosed, StripePackets: c.stripePackets,
 		Lost: c.lostCount, PTOs: c.ptoTotal,
-		Filled: c.cc.filled, Loss: -1, Resume: c.cr.outcome, Spurious: c.spurious,
+		Loss: -1, Spurious: c.spurious,
 		DatagramsRecv: c.dgRecv, DatagramsOverrun: c.dgOverrun,
 		SentBytes: c.sentBytes, SentPackets: c.sentPackets, LostBytes: c.lostBytes, DeliveredBytes: c.delivered,
 		Turns: c.turns, Flushes: c.flushes,
-		Mode: c.cc.mode.String(), PacingRate: c.cc.pacingRate(c.srtt), LossFactor: c.cc.lossFactor(),
-		LossBelow: c.cc.lossDown, LossAt: c.cc.lossUp, Overdriven: c.cc.congested, Knee: c.cc.knee, PathRTT: c.cc.minRTT,
 		PacketLoss: c.loss.share}
-	if c.cc.fateRuns > 0 {
-		st.Loss = c.cc.lossDown
+	if cc := c.cc; cc != nil {
+		st.Mode, st.Bandwidth, st.PacingRate = cc.mode.String(), cc.bw.get(), cc.pacingRate(c.srtt)
+		st.Filled, st.Resume, st.PathRTT = cc.filled, c.cr.outcome, cc.minRTT
+		st.LossFactor, st.LossBelow, st.LossAt = cc.lossFactor(), cc.lossDown, cc.lossUp
+		st.Overdriven, st.Knee = cc.congested, cc.knee
+		if cc.fateRuns > 0 {
+			st.Loss = cc.lossDown
+		}
+	} else {
+		st.Mode, st.PacingRate, st.PathRTT, st.LossFactor = "fixed", c.fixed.rate, c.fixed.rtt, 1
 	}
 	c.lossPermille.Store(uint32(c.loss.share * 1000))
 	c.mu.Lock()
@@ -808,6 +826,10 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 					}
 				}
 			}
+		case fStreamRate:
+			if !c.cfg.Client && c.cc != nil {
+				c.useFixed(int64(f.max), c.cc.mss)
+			}
 		case fWindows:
 			// What the far end holds, where it is not the usual: every
 			// stream begins there, and those it has not yet moved on stand
@@ -964,14 +986,17 @@ func (c *Conn) updateRTT(sample, ackDelay time.Duration) {
 	}
 	if c.srtt == 0 {
 		c.srtt, c.rttvar = adj, adj/2
-		return
+	} else {
+		d := c.srtt - adj
+		if d < 0 {
+			d = -d
+		}
+		c.rttvar = (3*c.rttvar + d) / 4
+		c.srtt = (7*c.srtt + adj) / 8
 	}
-	d := c.srtt - adj
-	if d < 0 {
-		d = -d
+	if c.cc == nil {
+		c.fixed.updateRTT(c.srtt)
 	}
-	c.rttvar = (3*c.rttvar + d) / 4
-	c.srtt = (7*c.srtt + adj) / 8
 }
 
 func (c *Conn) onFramesAcked(p *sentPacket) {
@@ -1022,7 +1047,7 @@ func (c *Conn) queueAckFrequency() {
 	if c.srtt == 0 {
 		return
 	}
-	every := ackEveryFor(c.cc.cwnd(), c.cfg.MaxPacket())
+	every := ackEveryFor(c.cwnd(), c.cfg.MaxPacket())
 	delay := min(max(c.srtt/4, time.Millisecond), c.cfg.MaxAckDelay)
 	if every == c.afThresh && delay > c.afDelay*3/4 && delay < c.afDelay*5/4 {
 		return
@@ -1148,8 +1173,8 @@ func (c *Conn) keepsAlive() bool {
 // first acknowledgements made room -- and one response in six, short of
 // symbols until then, took that trip longer.
 func (c *Conn) windowOpen(size int) bool {
-	w := c.cc.cwnd()
-	if len(c.supply) > 0 && c.supply[0].tail && c.cc.mode != bbrProbeRTT {
+	w := c.cwnd()
+	if c.cc != nil && len(c.supply) > 0 && c.supply[0].tail && c.cc.mode != bbrProbeRTT {
 		w *= 2 // (not in ProbeRTT, which is there to empty the path)
 	}
 	return c.inflight+size <= w
@@ -1205,7 +1230,9 @@ func (c *Conn) sendAll(now time.Time) {
 		c.flush(now)
 		c.wakeWriters()
 	}()
-	c.crCheck(now)
+	if c.cc != nil {
+		c.crCheck(now)
+	}
 	c.stripesReview(now)
 	if c.backlog == 0 && c.inflight > 0 {
 		// All sent, the window full or not: the burst has ended as far as new
@@ -1213,7 +1240,7 @@ func (c *Conn) sendAll(now time.Time) {
 		// its last repairs back a round trip.
 		c.quiet(now, false)
 	}
-	if c.inflight == 0 && c.backlog > 0 && c.backlog <= maxShortBurst && c.burstLeft <= 0 {
+	if c.cc != nil && c.inflight == 0 && c.backlog > 0 && c.backlog <= maxShortBurst && c.burstLeft <= 0 {
 		srtt := c.srtt
 		if srtt == 0 {
 			srtt = c.cfg.InitialRTT
@@ -1224,8 +1251,12 @@ func (c *Conn) sendAll(now time.Time) {
 	// What is waiting to go: the streams' data, and a packet at least for
 	// each stripe being sent repairs.
 	waiting := c.backlog + uint64(len(c.supply))*uint64(c.cfg.MaxPacket())
-	if bdp := c.cc.bdp(); (c.cc.bw.get() > 0 && uint64(c.inflight)+waiting < uint64(bdp)) ||
-		(c.cc.bw.get() == 0 && waiting < uint64(c.cfg.MaxPacket()) && c.inflight < c.cc.cwnd()) {
+	bdp, known := c.fixed.bdp, true
+	if c.cc != nil {
+		bdp, known = c.cc.bdp(), c.cc.bw.get() > 0
+	}
+	if (known && uint64(c.inflight)+waiting < uint64(bdp)) ||
+		(!known && waiting < uint64(c.cfg.MaxPacket()) && c.inflight < c.cwnd()) {
 		// What is in flight and waiting cannot fill the pipe: a burst shorter
 		// than the path's worth measures how fast it was sent, not how fast
 		// the path is, and its rate samples must not lower the estimate.
@@ -1393,22 +1424,27 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	if c.inflight == 0 {
 		c.firstSentAt, c.deliveredAt = now, now
 	}
-	// A packet with neither data nor a repair in it (a ping, a window update)
-	// was not sent because there was something to send: what its delivery
-	// measures is the sender's pause, not the path's rate. Nor does one sent
-	// in ProbeRTT, where the sender holds itself to half the path's worth on
-	// purpose.
-	carries := rep != nil
-	for _, f := range frames {
-		if f.typ == fStream || f.typ == fDatagram {
-			carries = true
-			break
+	p := &sentPacket{pn: pn, at: now, size: len(b), frames: frames, mark: mark}
+	if c.cc != nil {
+		// A packet with neither data nor a repair in it (a ping, a window update)
+		// was not sent because there was something to send: what its delivery
+		// measures is the sender's pause, not the path's rate. Nor does one sent
+		// in ProbeRTT, where the sender holds itself to half the path's worth on
+		// purpose.
+		carries := rep != nil
+		for _, f := range frames {
+			if f.typ == fStream || f.typ == fDatagram {
+				carries = true
+				break
+			}
+		}
+		limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
+		p.delivered, p.deliveredAt, p.firstSentAt, p.appLimited = c.delivered, c.deliveredAt, c.firstSentAt, limited
+		p.phase, p.cycle = c.crPhaseNow(limited), c.cc.cycleID(limited)
+		if p.deliveredAt.IsZero() {
+			p.deliveredAt = now
 		}
 	}
-	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
-	p := &sentPacket{pn: pn, at: now, size: len(b), frames: frames, delivered: c.delivered,
-		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt, appLimited: limited,
-		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
 	if rep != nil {
 		p.st, p.repair = rep, true
 		rep.reps = append(rep.reps, p)
@@ -1421,28 +1457,28 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	if p.phase == crPhase {
 		c.cr.sent += float64(p.size)
 	}
-	if p.deliveredAt.IsZero() {
-		p.deliveredAt = now
-	}
 	c.unacked = append(c.unacked, p)
 	c.listed += len(b)
 	c.inflight += len(b)
 	c.lastEliciting = now
-	srtt := c.srtt
-	if srtt == 0 {
-		srtt = c.cfg.InitialRTT
-	}
-	rate := c.cc.pacingRate(srtt)
-	if c.burstLeft > 0 {
-		// A short burst after a pause goes out within a quarter of the round
-		// trip, whatever the estimate: bursts this short cannot measure the
-		// path (their samples are too brief to count), so the estimate they
-		// leave is low, and pacing them at it would add up to half a round trip
-		// to every response.
-		rate = max(rate, c.burstRate)
-		c.burstLeft -= len(b)
-	} else if rep != nil {
-		rate = max(rate, rep.burstRate) // and the repairs of such a burst are of it
+	rate := c.fixed.rate
+	if c.cc != nil {
+		srtt := c.srtt
+		if srtt == 0 {
+			srtt = c.cfg.InitialRTT
+		}
+		rate = c.cc.pacingRate(srtt)
+		if c.burstLeft > 0 {
+			// A short burst after a pause goes out within a quarter of the round
+			// trip, whatever the estimate: bursts this short cannot measure the
+			// path (their samples are too brief to count), so the estimate they
+			// leave is low, and pacing them at it would add up to half a round trip
+			// to every response.
+			rate = max(rate, c.burstRate)
+			c.burstLeft -= len(b)
+		} else if rep != nil {
+			rate = max(rate, rep.burstRate) // and the repairs of such a burst are of it
+		}
 	}
 	if rate > 0 {
 		gap := time.Duration(float64(len(b)) / rate * float64(time.Second))
@@ -1572,6 +1608,12 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 
 // fill adds control frames, then data, to the packet.
 func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+	// Put the request before OPEN. The stripe protects both frames, so
+	// a lost request also reaches onFrames when the packet is rebuilt.
+	if c.pn == 1 && c.cfg.Client && c.cfg.DownloadRate > 0 {
+		b = putUv(append(b, fStreamRate), uint64(c.cfg.DownloadRate))
+		frames = append(frames, sentFrame{typ: fStreamRate})
+	}
 	// This end's windows, where they are not the usual, go with the first
 	// packet it has occasion to build: by themselves if nothing else does.
 	if c.windowsDue {

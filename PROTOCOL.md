@@ -235,6 +235,18 @@ only the packet's length.
 
 A receiver ignores a frame whose type it does not know.
 
+Inside a STREAM packet, the client may request a fixed download target with
+`STREAM_RATE = 0x10 | bits-per-second (unsigned varint)`. This type belongs
+to the inner stream layer. It may appear only as the first frame after the
+packet number and watermark in client packet 1. The value must be positive
+and at most 10¹² bit/s. Omit it for automatic download pacing.
+
+The usual stripe protects the request together with OPEN. The server applies
+it once, including when packet 1 is rebuilt. The target covers all streams
+sharing that token and survives a change of the underlying session. Upload
+pacing is local to the client. There is no capability negotiation for this
+extension, so both ends must support it before fixed downloads are enabled.
+
 ### 5.1 Application data
 
 One application datagram is carried as one DATA frame, or as several FRAG

@@ -518,6 +518,8 @@ func (c *Client) streamConn() *clientStreams {
 		MaxPacket:    c.maxStreamPacket,
 		InitialRTT:   initRTT,
 		Reserve:      c.streamReserve(),
+		UploadRate:   c.cfg.UploadRate,
+		DownloadRate: c.cfg.DownloadRate,
 		Arrived:      c.arrived,
 		IdleTimeout:  streamIdle,
 		Keepalive:    streamKeepalive,
