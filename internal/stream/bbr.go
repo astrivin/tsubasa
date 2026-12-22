@@ -21,9 +21,10 @@ type bbr struct {
 	pacingGain float64
 	cwndGain   float64
 
-	bw     maxFilter // bytes per second, over the last bwRounds rounds
-	minRTT time.Duration
-	minAt  time.Time
+	bw          maxFilter // bytes per second over the last bwRounds usable rounds
+	windowBound bool      // the window held back ready data in this round
+	minRTT      time.Duration
+	minAt       time.Time
 
 	round         uint64
 	nextRoundAt   uint64 // delivered bytes that end the current round
@@ -93,7 +94,8 @@ const (
 )
 
 const (
-	bbrHighGain = 2.885 // 2/ln 2: the gain that doubles the rate each round
+	probeBWCwndGain = 2
+	bbrHighGain     = 2.885 // 2/ln 2: the gain that doubles the rate each round
 	// A round that loses more than it delivers, of this many packets at
 	// least, is beyond any loss the rate makes up for; startup is over its
 	// path when lossRoundsOver such rounds running delivered alike.
@@ -145,16 +147,50 @@ type rateSample struct {
 	rate           float64 // bytes per second; 0 when no sample
 	priorDelivered uint64  // delivered when the newest acknowledged packet was sent
 	appLimited     bool
+	delayed        bool          // a local pacing pause overlaps the sample
+	senderLimited  bool          // expired local pacing credit accounts for the shortfall
 	rtt            time.Duration // 0 when none
+}
+
+// finishBandwidthRound decides whether the round gave a usable lower
+// delivery rate. Ordinary samples and higher rates are applied immediately.
+func (b *bbr) finishBandwidthRound() {
+	f := &b.bw
+	// Queued ACKs after a stall start with the oldest, slowest
+	// samples. Judge these together once the whole round is known.
+	queued := b.windowBound && b.filled && b.minRTT > 0 && b.roundMinRTT > probeBWCwndGain*b.minRTT
+	if f.delayedRate > 0 {
+		if f.delayExplained && !b.congested && !queued && f.last != b.round {
+			f.protectedUntil = b.round + bwRounds
+		} else {
+			f.update(b.round, f.delayedRate)
+			b.pathSampled = true
+		}
+	}
+	// A full window and a whole round slower than the time needed
+	// to deliver that window contradict a previously protected peak.
+	// Rebase on actual measurements before ProbeRTT sizes a larger
+	// window from the standing queue.
+	if queued && f.protectedUntil > b.round && f.last == b.round {
+		f.reset(b.round, f.slots[f.pos])
+	}
+	b.windowBound = false
+	f.delayedRate, f.delayExplained = 0, false
 }
 
 // onAck folds in a report: delivered is the connection's delivered bytes after it,
 // inflight the bytes still unacknowledged.
 func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int) {
+	// Loss rising with the sending rate is independent evidence of a
+	// bottleneck. Keep measuring it even if the sender was late too.
+	if b.congested {
+		rs.senderLimited = false
+	}
 	if rs.rtt > 0 && (b.roundMinRTT == 0 || rs.rtt < b.roundMinRTT) {
 		b.roundMinRTT = rs.rtt
 	}
 	if rs.priorDelivered >= b.nextRoundAt {
+		b.finishBandwidthRound()
 		b.round++
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
@@ -178,8 +214,13 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		if b.knee > 0 && rate > b.knee {
 			rate = b.knee // more than the path passes for long: a limiter's saved-up burst
 		}
-		b.bw.update(b.round, rate)
-		b.pathSampled = b.pathSampled || !rs.appLimited
+		if rs.delayed && rate < b.bw.get() {
+			b.bw.delayedRate = max(b.bw.delayedRate, rate)
+			b.bw.delayExplained = b.bw.delayExplained || rs.senderLimited
+		} else {
+			b.bw.update(b.round, rate)
+			b.pathSampled = b.pathSampled || !rs.appLimited
+		}
 	}
 	// The shortest round trip is the path's with no queue of this sender's on
 	// it. A sample as short says so again. When none has for minRTTWindow,
@@ -213,7 +254,10 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			b.enterProbeBW(now)
 		}
 	case bbrProbeBW:
-		b.advanceCycle(now, inflight)
+		if rs.senderLimited && b.round >= b.bw.last+bwRounds {
+			b.fruitless = 0 // revalidate a stale estimate at the next regular probe
+		}
+		b.advanceCycle(now, inflight, rs.senderLimited)
 	case bbrProbeRTT:
 		// Its time counts from when what is in flight is down to its window,
 		// and it ends that time and a round later. (Counted from four
@@ -551,7 +595,7 @@ func (b *bbr) lossFactor() float64 {
 }
 
 func (b *bbr) checkFullPipe(rs rateSample) {
-	if b.filled || b.hold || rs.appLimited {
+	if b.filled || b.hold || rs.appLimited || rs.senderLimited {
 		return
 	}
 	if b.ceiling > 0 && b.bw.get() >= crCeiling*b.ceiling {
@@ -572,18 +616,20 @@ func (b *bbr) checkFullPipe(rs rateSample) {
 }
 
 func (b *bbr) enterProbeBW(now time.Time) {
-	b.mode, b.cwndGain = bbrProbeBW, 2
+	b.mode, b.cwndGain = bbrProbeBW, probeBWCwndGain
 	b.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it
 	b.beginCycle(false)
 	b.pacingGain = probeBWGains[b.cycleIdx]
 	b.cycleAt = now
 }
 
-func (b *bbr) advanceCycle(now time.Time, inflight int) {
+func (b *bbr) advanceCycle(now time.Time, inflight int, senderLimited bool) {
 	elapsed := now.Sub(b.cycleAt) > b.minRTT
 	switch b.pacingGain {
 	case 1.25:
-		if !elapsed || inflight < b.bdpGain(1.25) {
+		// A delayed sender may never fill the probe window. Let it drain
+		// after a round so the next cycle gets a fresh attempt.
+		if !elapsed || (!senderLimited && inflight < b.bdpGain(1.25)) {
 			return
 		}
 	case 0.75:
@@ -673,31 +719,34 @@ func (b *bbr) pacingRate(srtt time.Duration) float64 {
 	return max(initial, floor)
 }
 
-// maxFilter keeps the highest value seen over the last bwRounds rounds. The
-// answer is kept, not worked out on every read: the window and the pacing
-// read it for every packet.
+// maxFilter ages only on rounds with an accepted bandwidth sample. ACK
+// rounds still advance for ProbeRTT and recovery during a local stall.
 type maxFilter struct {
-	slots [bwRounds]struct {
-		round uint64
-		v     float64
-		set   bool
-	}
-	max float64
+	slots [bwRounds]float64
+	last  uint64 // ACK round of the latest accepted sample
+	pos   int
+	max   float64
+
+	delayedRate    float64 // best measurement spanning a pause this round
+	delayExplained bool    // the local budget explains a low sample
+	protectedUntil uint64  // ACK round when a held peak would normally expire
 }
 
 func (f *maxFilter) update(round uint64, v float64) {
-	s := &f.slots[round%bwRounds]
-	if !s.set || s.round != round {
-		s.round, s.v, s.set = round, v, true
-	} else if v > s.v {
-		s.v = v
-	}
-	f.max = 0
-	for _, s := range f.slots {
-		if s.set && round-s.round < bwRounds && s.v > f.max {
-			f.max = s.v
+	if round != f.last {
+		f.last = round
+		f.pos = (f.pos + 1) % bwRounds
+		old := f.slots[f.pos]
+		f.slots[f.pos] = 0
+		if old == f.max {
+			f.max = 0
+			for _, s := range f.slots {
+				f.max = max(f.max, s)
+			}
 		}
 	}
+	f.slots[f.pos] = max(f.slots[f.pos], v)
+	f.max = max(f.max, v)
 }
 
 func (f *maxFilter) get() float64 { return f.max }

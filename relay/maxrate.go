@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/stream"
 )
 
 // ParseRate reads a rate in bits a second: a number and k, M or G (powers of
@@ -41,7 +43,7 @@ func (l *rateLine) take(n int) time.Time {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if floor := now.Add(-2 * time.Millisecond); l.next.Before(floor) {
+	if floor := now.Add(-stream.MaxPacingCredit); l.next.Before(floor) {
 		l.next = floor // as a connection's own pacing has it
 	}
 	l.next = l.next.Add(time.Duration(float64(n+ipUDPHeader) / l.rate * float64(time.Second)))

@@ -137,8 +137,11 @@ const (
 	// sent that packet and slept again: at 340 Mbit/s 24 000 turns of the
 	// loop a second, 1.6 packets to a system call, and a quarter of the
 	// processor time spent putting threads to sleep and waking them.)
-	pacingQuantum  = time.Millisecond
-	minPacketBytes = 256
+	pacingQuantum = time.Millisecond
+	// MaxPacingCredit bounds how much a late sender can catch up, both
+	// on its own pacer and on the shared rate limiter.
+	MaxPacingCredit = 2 * pacingQuantum
+	minPacketBytes  = 256
 	// noPacketPoll: how often the loop looks again while no packet can go.
 	noPacketPoll = 20 * time.Millisecond
 	// windowStep: the peer is told it may send further each time that has
@@ -190,6 +193,7 @@ type Conn struct {
 	appLimitedUntil uint64
 	cc              *bbr
 	nextSend        time.Time
+	pace            pacingBudget
 
 	elicitedNoAk int
 	ackThresh    int           // acknowledge after this many packets that ask for one (the peer's fAckFreq)
@@ -302,23 +306,26 @@ type ctrlFrame struct {
 // sentPacket is a packet that asks for an acknowledgement, and what became
 // of it.
 type sentPacket struct {
-	pn          uint64
-	at          time.Time
-	size        int
-	frames      []sentFrame
-	delivered   uint64
-	deliveredAt time.Time
-	firstSentAt time.Time
-	appLimited  bool
-	phase       uint8 // the congestion controller's, when it was sent
-	cycle       uint8 // and its gain cycle (bbr.cycleID)
+	pn               uint64
+	at               time.Time
+	size             int
+	frames           []sentFrame
+	delivered        uint64
+	deliveredAt      time.Time
+	sendElapsed      time.Duration
+	missedAtSend     float64
+	missedDuringSend float64
+	missedAtDelivery float64
+	appLimited       bool
+	phase            uint8 // the congestion controller's, when it was sent
+	cycle            uint8 // and its gain cycle (bbr.cycleID)
 
-	mark   uint64  // the watermark it carried
-	st     *stripe // the stripe it is of, or is a repair of
 	repair bool    // a repair of st
-	b      []byte  // the packet as it went, until st has it laid out for coding or is whole
 	must   bool    // something in it has to arrive
 	in     bool    // the far end has it: below the number nothing is missing under, or its stripe is whole
+	mark   uint64  // the watermark it carried
+	st     *stripe // the stripe it is of, or is a repair of
+	b      []byte  // the packet as it went, until st has it laid out for coding or is whole
 }
 
 type sentFrame struct {
@@ -616,6 +623,7 @@ func (c *Conn) run() {
 		case p := <-c.in:
 			c.turns[0]++
 			now := time.Now()
+			c.accountPacingDelay(now)
 			c.onPacket(p, now)
 			for i := 0; i < 64; i++ { // take what else is waiting before replying
 				select {
@@ -1102,8 +1110,25 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	mp := c.cfg.MaxPacket()
-	if c.wantSend() && c.windowOpen(mp) {
-		consider(c.paceWake())
+	c.pace.due = time.Time{}
+	if ready, data := c.sendReady(); ready {
+		open := c.windowOpen(mp)
+		if open {
+			consider(c.paceWake())
+		}
+		if data && mp >= minPacketBytes {
+			if !open {
+				c.cc.windowBound = true
+			} else if !c.nextSend.IsZero() {
+				c.pace.due = c.nextSend
+				if c.pace.due.Before(now) {
+					c.pace.due = now // exclude time already spent idle or blocked
+				}
+			}
+		}
+	}
+	if c.inflight == 0 && c.pace.due.IsZero() {
+		c.pace.atFirst = c.pace.total // the next transfer starts fresh
 	}
 	d := next.Sub(now)
 	if d < 0 {
@@ -1178,27 +1203,35 @@ func (c *Conn) hasUnsent() bool {
 }
 
 func (c *Conn) wantSend() bool {
+	ready, _ := c.sendReady()
+	return ready
+}
+
+// Distinguish a wait for sendable payload from a control-only wakeup.
+func (c *Conn) sendReady() (ready, data bool) {
 	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
-		return true
+		return true, len(c.supply) > 0
 	}
 	c.mu.Lock()
 	if len(c.dgOut) > 0 {
 		c.mu.Unlock()
-		return true
+		return true, true
 	}
 	defer c.mu.Unlock()
 	for _, s := range c.streams {
 		s.mu.Lock()
-		w := s.hasSendable(c.connPeerMax > c.connSent)
+		w, data := s.hasSendable(c.connPeerMax > c.connSent)
 		s.mu.Unlock()
 		if w {
-			return true
+			return true, data
 		}
 	}
-	return false
+	return false, false
 }
 
 func (c *Conn) sendAll(now time.Time) {
+	c.accountPacingDelay(now)
+	c.pace.due = time.Time{}
 	c.queueWindowUpdates(now)
 	c.queueAckFrequency()
 	defer func() {
@@ -1254,6 +1287,10 @@ func (c *Conn) sendAll(now time.Time) {
 				c.quiet(now, true)
 			}
 			return // a report, or the pacing timer brings the loop back
+		}
+		if i > 0 && !probe {
+			// A batch write or preemption can delay this send loop too.
+			c.pace.due = c.nextSend
 		}
 		sent, eliciting := c.sendPacket(now, mp, true)
 		if !sent {
@@ -1392,6 +1429,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	c.lastSendAt = now
 	if c.inflight == 0 {
 		c.firstSentAt, c.deliveredAt = now, now
+		// If queued ACKs drained a busy flight while the sender was
+		// stalled, its next flight still reflects the missed sends.
+		// Keep atFirst until a post-pause packet is acknowledged.
+		c.pace.atDelivery = c.pace.total
 	}
 	// A packet with neither data nor a repair in it (a ping, a window update)
 	// was not sent because there was something to send: what its delivery
@@ -1405,10 +1446,17 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 			break
 		}
 	}
+	if carries && !c.pace.due.IsZero() {
+		c.accountPacingDelay(now)
+	}
 	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
-	p := &sentPacket{pn: pn, at: now, size: len(b), frames: frames, delivered: c.delivered,
-		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt, appLimited: limited,
-		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
+	p := &sentPacket{
+		pn: pn, at: now, size: len(b), frames: frames, mark: mark,
+		delivered: c.delivered, deliveredAt: c.deliveredAt, sendElapsed: now.Sub(c.firstSentAt),
+		missedAtSend: c.pace.total, missedDuringSend: c.pace.total - c.pace.atFirst,
+		missedAtDelivery: c.pace.atDelivery, appLimited: limited,
+		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited),
+	}
 	if rep != nil {
 		p.st, p.repair = rep, true
 		rep.reps = append(rep.reps, p)
@@ -1433,6 +1481,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		srtt = c.cfg.InitialRTT
 	}
 	rate := c.cc.pacingRate(srtt)
+	c.pace.rate = rate // short-burst boosts do not buy extra protection
 	if c.burstLeft > 0 {
 		// A short burst after a pause goes out within a quarter of the round
 		// trip, whatever the estimate: bursts this short cannot measure the
@@ -1446,13 +1495,16 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	}
 	if rate > 0 {
 		gap := time.Duration(float64(len(b)) / rate * float64(time.Second))
-		if floor := now.Add(-2 * time.Millisecond); c.nextSend.Before(floor) {
+		if floor := now.Add(-MaxPacingCredit); c.nextSend.Before(floor) {
 			c.nextSend = floor // a quiet spell earns no more than a short burst
 		}
 		c.nextSend = c.nextSend.Add(gap)
 	}
 	if c.cfg.Reserve != nil {
 		if t := c.cfg.Reserve(len(b)); t.After(c.nextSend) {
+			if t.After(now) {
+				c.pace.rate = min(c.pace.rate, float64(len(b))/t.Sub(now).Seconds())
+			}
 			c.nextSend = t
 		}
 	}

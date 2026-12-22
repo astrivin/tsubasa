@@ -240,17 +240,14 @@ func (s *Stream) finQueued() bool { return s.writeClosed }
 
 func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
 
-func (s *Stream) hasSendable(connCredit bool) bool {
+func (s *Stream) hasSendable(connCredit bool) (ready, data bool) {
 	if s.resetSent || s.resetRecv {
-		return false
+		return false, false
 	}
-	if s.local && !s.openSent {
-		return true
+	if connCredit && s.sendNext < s.peerMax && s.sendNext < s.finOff() {
+		return true, true
 	}
-	if s.sendNext < s.finOff() && s.sendNext < s.peerMax && connCredit {
-		return true
-	}
-	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
+	return (s.local && !s.openSent) || (s.writeClosed && !s.finSent && s.sendNext == s.finOff()), false
 }
 
 // takeBytes appends the next n bytes to send to b and lets go of them: they

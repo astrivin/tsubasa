@@ -341,6 +341,7 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 	// What has arrived, by the far end's count of bytes.
 	if t.bytes > was.bytes {
 		c.delivered, c.deliveredAt = t.bytes, now
+		c.pace.atDelivery = c.pace.total
 		c.ptoCount = 0
 	}
 	// The round trip and the rate, by the packet that is now the largest
@@ -360,17 +361,24 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 		if c.minRTT > 0 && c.latestRTT > 8*c.minRTT+20*time.Millisecond {
 			c.note("rtt sample %v for pn %d (held %dus, min %v)", c.latestRTT, t.largest, t.delay, c.minRTT)
 		}
-		c.firstSentAt = p.at
-		interval := p.at.Sub(p.firstSentAt)
-		if ack := now.Sub(p.deliveredAt); ack > interval {
-			interval = ack
-		}
+		c.firstSentAt, c.pace.atFirst = p.at, p.missedAtSend
+		interval := max(p.sendElapsed, now.Sub(p.deliveredAt))
 		floor := c.minRTT
 		if floor <= 0 {
 			floor = time.Millisecond
 		}
 		if interval >= floor/2 && interval > 0 && c.delivered > p.delivered {
-			rs.rate = float64(c.delivered-p.delivered) / interval.Seconds()
+			bytes := float64(c.delivered - p.delivered)
+			rs.rate = bytes / interval.Seconds()
+			// The send and ACK intervals can cover the same pause.
+			// Use the larger budget once and keep the measured rate intact.
+			missed := max(p.missedDuringSend, c.pace.total-p.missedAtDelivery)
+			if missed > 0 {
+				rs.delayed = true
+				shortfall := c.cc.bw.get()*interval.Seconds() - bytes
+				// A sample can end up to one packet short of the pacing budget.
+				rs.senderLimited = shortfall > 0 && shortfall <= missed+float64(c.cc.mss)
+			}
 		}
 		rs.priorDelivered = p.delivered
 		rs.appLimited = p.appLimited
