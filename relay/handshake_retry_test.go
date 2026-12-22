@@ -25,7 +25,7 @@ func dialThrough(t *testing.T, log *wireLog) (time.Duration, error) {
 	go log.run(ctx)
 
 	began := time.Now()
-	w, l, err := dialHandshake(log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
+	w, l, err := dialHandshake(t.Context(), log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
 	took := time.Since(began)
 	if err == nil {
 		// The session returned is one the server holds: a datagram under it is taken.

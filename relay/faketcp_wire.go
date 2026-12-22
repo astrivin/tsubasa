@@ -128,8 +128,8 @@ func (c *Client) closeFakeTCPFirewall() {
 
 // dialFakeTCP brings up a client fake-TCP wire from the route's source IP and a
 // source port reserved by the kernel; isn is from Config.synISN.
-func dialFakeTCP(server *net.UDPAddr, timeout time.Duration, isn uint32) (wireConn, error) {
-	probe, err := net.Dial("udp", server.String()) // no packet sent; just resolves the source IP
+func dialFakeTCP(ctx context.Context, server *net.UDPAddr, timeout time.Duration, isn uint32) (wireConn, error) {
+	probe, err := (&net.Dialer{}).DialContext(ctx, "udp", server.String()) // no packet sent; just resolves the source IP
 	if err != nil {
 		return nil, fmt.Errorf("faketcp: route to %v: %w", server, err)
 	}
@@ -139,14 +139,14 @@ func dialFakeTCP(server *net.UDPAddr, timeout time.Duration, isn uint32) (wireCo
 	if !ok {
 		return nil, fmt.Errorf("faketcp: bad local ip %v", local.IP)
 	}
-	return faketcp.Dial(lip.Unmap(), 0, toAddrPort(server), isn, timeout)
+	return faketcp.DialContext(ctx, lip.Unmap(), 0, toAddrPort(server), isn, timeout)
 }
 
 // dialFakeTCPPaths opens a fixed set of candidate flows in parallel. Each keeps
 // its own TCP state (and TLS hello under a look), while the existing link probes
 // them and carries traffic on one measured best path. A failed candidate does
 // not tear down the established session.
-func dialFakeTCPPaths(first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator, l *link.Link) wireConn {
+func dialFakeTCPPaths(ctx context.Context, first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator, l *link.Link) wireConn {
 	n := cfg.paths()
 	wires, errs := make([]wireConn, n-1), make([]error, n-1)
 	var wg sync.WaitGroup
@@ -154,9 +154,11 @@ func dialFakeTCPPaths(first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.O
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			w, err := dialFakeTCPWire(addr, 5*time.Second, cfg.synISN(time.Now()))
+			w, err := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now()))
 			if err == nil && cfg.lookSegments() {
+				stop := context.AfterFunc(ctx, func() { _ = w.Close() })
 				_, _, err = segmentHandshake(w, cfg, &crypto.PathJoin{SID: l.ID(), Path: uint8(i + 1)}, 2*l.HandshakeRTT()+lookResend)
+				stop()
 			}
 			if err != nil {
 				if w != nil {

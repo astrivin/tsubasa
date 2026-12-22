@@ -262,7 +262,7 @@ func TestPostQuantumExchangeGivesUpAtItsDeadline(t *testing.T) {
 	go log.run(ctx)
 
 	began := time.Now()
-	w, _, err := dialHandshake(log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
+	w, _, err := dialHandshake(t.Context(), log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
 	took := time.Since(began)
 	if err == nil {
 		w.Close()

@@ -5,6 +5,7 @@
 package faketcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -64,6 +65,14 @@ type Conn struct {
 // reserves a kernel-selected TCP port when localPort is zero and retransmits
 // the SYN until the handshake completes or timeout elapses.
 func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint32, timeout time.Duration) (WireConn, error) {
+	return DialContext(context.Background(), localIP, localPort, server, isn, timeout)
+}
+
+// DialContext also lets the client stop an unanswered SYN during shutdown.
+func DialContext(ctx context.Context, localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint32, timeout time.Duration) (WireConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	localIP = localIP.Unmap()
 	server = netip.AddrPortFrom(server.Addr().Unmap(), server.Port())
 	if !localIP.IsValid() || !server.IsValid() || localIP.Is4() != server.Addr().Is4() || server.Port() == 0 ||
@@ -92,15 +101,18 @@ func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint3
 	s.start() // safe now: c.s is set, so a fast reply can't hit a nil socket
 
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
 		if syn := c.ep.Open(); syn != nil {
 			_ = s.send(syn, sip)
 		}
-		if waitFor(func() bool { return c.ep.Established() }, min(300*time.Millisecond, time.Until(deadline))) {
+		if waitFor(ctx, c.ep.Established, min(300*time.Millisecond, time.Until(deadline))) {
 			return c, nil
 		}
 	}
 	s.close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return nil, errors.New("faketcp: handshake timed out (path may block TCP too)")
 }
 
@@ -145,13 +157,13 @@ func (timeoutError) Error() string   { return "faketcp: i/o timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
 
-func waitFor(cond func() bool, d time.Duration) bool {
+func waitFor(ctx context.Context, cond func() bool, d time.Duration) bool {
 	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
 		if cond() {
 			return true
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return cond()
+	return ctx.Err() == nil && cond()
 }

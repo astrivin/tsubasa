@@ -5,6 +5,7 @@
 package faketcp
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os/exec"
@@ -173,5 +174,65 @@ func TestRSTCleanupFailureIsReturned(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("repeated Close retried commands: %d", calls)
+	}
+}
+
+func TestRSTCleanupRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		retry, fail   bool
+	}{
+		{"absent", "iptables: Bad rule (does a matching rule exist in that chain?).", false, false},
+		{"lock", "Another app is currently holding the xtables lock.", true, false},
+		{"busy", "Resource temporarily unavailable", true, true},
+		{"denied", "permission denied", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := iptablesExec
+			defer func() { iptablesExec = old }()
+			var calls [][]string
+			iptablesExec = func(args ...string) ([]byte, error) {
+				calls = append(calls, slices.Clone(args))
+				if args[4] == "-D" && (len(calls) == 2 || tc.fail) {
+					return []byte(tc.message), errors.New("failed")
+				}
+				return nil, nil
+			}
+			h, err := HoldClientFirewall(netip.MustParseAddrPort("198.51.100.1:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = h.Close()
+			if (err != nil) != tc.fail || h.Close() != err {
+				t.Fatalf("unexpected cleanup result: %v", err)
+			}
+			want := 2
+			if tc.retry {
+				want++
+			}
+			if len(calls) != want || !slices.Equal(calls[0][7:], calls[1][6:]) || tc.retry && !slices.Equal(calls[1], calls[2]) {
+				t.Fatalf("unexpected commands: %v", calls)
+			}
+			if tc.fail && (!strings.Contains(err.Error(), "198.51.100.1") || !strings.Contains(err.Error(), calls[0][slices.Index(calls[0], "--comment")+1])) {
+				t.Fatalf("missing destination or tag: %v", err)
+			}
+		})
+	}
+}
+
+func TestNFTDeleteAfterTimeout(t *testing.T) {
+	calls := 0
+	run := func(args ...string) ([]byte, error) {
+		calls++
+		if !slices.Equal(args, []string{"delete", "table", "inet", "private"}) {
+			t.Fatalf("unexpected nft deletion: %q", args)
+		}
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return []byte("Error: Could not process rule: No such file or directory"), errors.New("exit status 1")
+	}
+	if err := removeFirewallRule(run, "nft", "delete", "table", "inet", "private"); err != nil || calls != 2 {
+		t.Fatalf("uncertain deletion: %v after %d calls", err, calls)
 	}
 }

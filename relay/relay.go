@@ -1833,8 +1833,8 @@ type Client struct {
 	keepalive time.Duration
 	cal       *calib.Calibrator
 
-	hsMu    sync.Mutex // serializes (re)handshakes and shutdown
-	closing bool       // under hsMu; no new wire may open after shutdown
+	hsMu  sync.Mutex      // serializes (re)handshakes and shutdown
+	hsCtx context.Context // under hsMu; Start lifetime, nil once shut down
 
 	obf         *obfs.Obfuscator // owned outer obfuscator (nil if Config.Obfs off); reused across re-handshakes so an autotuned shaping mode persists
 	autoFecMin  atomic.Int64     // autotuner's FEC redundancy floor (0 = use cfg default)
@@ -1997,7 +1997,15 @@ func (c *Client) Start(ctx context.Context) error {
 	started := false
 	defer func() {
 		if !started {
+			c.hsMu.Lock()
+			c.hsCtx = nil
 			c.closeFakeTCPFirewall()
+			c.hsMu.Unlock()
+			if c.chain != nil && ctx.Err() != nil {
+				if ch := c.chain.WireClosed(); ch != nil {
+					<-ch
+				}
+			}
 			c.started.Store(false)
 			close(done)
 			close(wireDone)
@@ -2011,12 +2019,18 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	backoff := 200 * time.Millisecond
 	for {
-		if err := c.handshake(); err == nil {
+		c.hsMu.Lock()
+		c.hsCtx = ctx
+		err := c.handshake()
+		c.hsMu.Unlock()
+		if err == nil {
 			break
-		} else {
-			c.cfg.logf("handshake: %v (retrying)", err)
-			c.rotateServer() // try the next server (no-op with one)
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.cfg.logf("handshake: %v (retrying)", err)
+		c.rotateServer() // try the next server (no-op with one)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -2170,7 +2184,7 @@ func (c *Client) closeWireOnDone(ctx context.Context, wireDone chan struct{}) {
 	// caller-owned (and may be reused by a TCP fallback), so only close the wire
 	// this client opened.
 	c.hsMu.Lock()
-	c.closing = true
+	c.hsCtx = nil
 	c.mu.Lock()
 	w := c.tun
 	retired := c.retired
@@ -2184,6 +2198,9 @@ func (c *Client) closeWireOnDone(ctx context.Context, wireDone chan struct{}) {
 	}
 	c.closeFakeTCPFirewall()
 	c.hsMu.Unlock()
+	if c.chain != nil {
+		<-c.chain.WireClosed()
+	}
 }
 
 func (c *Client) currentWireFakeTCP() bool {
@@ -2756,7 +2773,7 @@ func (c Config) wayOut(server *net.UDPAddr) (net.IP, error) {
 // returning the connected socket and an established, cfg-shaped link. obf, when
 // non-nil, is the caller-owned obfuscator to reuse so an autotuned shaping mode
 // survives a reconnect; pass nil to derive a fresh one from cfg.
-func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *link.Link, error) {
+func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *link.Link, error) {
 	var wc wireConn
 	if cfg.carry != nil {
 		cc, derr := cfg.carry.dial() // a channel of the chain that carries the session
@@ -2765,11 +2782,15 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		}
 		wc = cc
 	} else if cfg.Transport == "faketcp" {
-		fc, derr := dialFakeTCPWire(addr, 5*time.Second, cfg.synISN(time.Now())) // the wire under TCP headers
+		fc, derr := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now())) // the wire under TCP headers
 		if derr != nil {
 			return nil, nil, derr
 		}
 		wc = fc
+		// An unanswered FakeTCP handshake holds hsMu. Interrupt its read on
+		// cancellation so shutdown can acquire the lock and release the rule.
+		stop := context.AfterFunc(ctx, func() { _ = fc.Close() })
+		defer stop()
 	} else {
 		udp, derr := cfg.dialUDP(addr)
 		if derr != nil {
@@ -2854,7 +2875,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 	}
 	_ = tun.SetReadDeadline(time.Time{})
 	if n := cfg.paths(); n > 1 && cfg.Transport == "faketcp" {
-		tun = dialFakeTCPPaths(tun, addr, cfg, obf, l)
+		tun = dialFakeTCPPaths(ctx, tun, addr, cfg, obf, l)
 	} else if n > 1 {
 		// The session is made; the other paths are sockets of their own to the same
 		// server, which learns each from the first packet it authenticates on it.
@@ -2908,12 +2929,12 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 }
 
 func (c *Client) handshake() error {
-	if c.closing {
+	curFakeTCP := c.currentWireFakeTCP()
+	if c.hsCtx == nil || (curFakeTCP && c.hsCtx.Err() != nil) {
 		return net.ErrClosed
 	}
 	server := c.currentServer()
 	cfg := c.cfg
-	curFakeTCP := c.currentWireFakeTCP()
 	if curFakeTCP { // explicit fake-TCP, or transport=auto chose fake-TCP for this (re)handshake
 		cfg.Transport = "faketcp"
 	} else if cfg.Transport == "auto" {
@@ -2925,7 +2946,13 @@ func (c *Client) handshake() error {
 			return err
 		}
 	}
-	tun, l, err := dialHandshake(addr, cfg, c.obf)
+	tun, l, err := dialHandshake(c.hsCtx, addr, cfg, c.obf)
+	if curFakeTCP && c.hsCtx.Err() != nil {
+		if tun != nil {
+			_ = tun.Close()
+		}
+		return net.ErrClosed
+	}
 	if err != nil {
 		if next := c.dialFailed(server, addr); next != 0 {
 			c.cfg.logf("no answer on port %d: the next handshake goes to port %d", addr.Port, next)
@@ -3264,12 +3291,12 @@ func (c *Client) tryFakeTCPSwitch(handshake func() error) bool {
 func (c *Client) probeFakeTCP() {
 	c.hsMu.Lock()
 	defer c.hsMu.Unlock()
-	if c.closing {
+	if c.hsCtx == nil || c.hsCtx.Err() != nil {
 		return
 	}
 	cfg := c.cfg
 	cfg.Transport = "faketcp" // what the switch will dial with, token and all
-	wc, err := dialFakeTCP(c.currentServer(), 3*time.Second, cfg.synISN(time.Now()))
+	wc, err := dialFakeTCPWire(c.hsCtx, c.currentServer(), 3*time.Second, cfg.synISN(time.Now()))
 	if err != nil {
 		return
 	}

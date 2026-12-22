@@ -36,8 +36,8 @@ func TestFakeTCPShutdownClosesDrainingWiresAndDestinationRule(t *testing.T) {
 	overUDP(t)
 	dial := dialFakeTCPWire
 	var wires []*watchedFakeTCPWire
-	dialFakeTCPWire = func(addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
-		w, err := dial(addr, wait, isn)
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
+		w, err := dial(ctx, addr, wait, isn)
 		if err != nil {
 			return nil, err
 		}
@@ -224,11 +224,11 @@ func TestFakeTCPFailedCandidateKeepsTheSession(t *testing.T) {
 	overUDP(t)
 	dial := dialFakeTCPWire
 	var calls atomic.Int32
-	dialFakeTCPWire = func(addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
 		if calls.Add(1) == 2 {
 			return nil, errors.New("candidate path unavailable")
 		}
-		return dial(addr, wait, isn)
+		return dial(ctx, addr, wait, isn)
 	}
 	cfg := probeCfg()
 	cfg.Transport, cfg.Paths = "faketcp", 3
@@ -238,7 +238,7 @@ func TestFakeTCPFailedCandidateKeepsTheSession(t *testing.T) {
 	defer srvConn.Close()
 	srv := NewServer(srvConn, startEcho(ctx, t), cfg)
 	go srv.Run(ctx)
-	w, l, err := dialHandshake(srvConn.LocalAddr().(*net.UDPAddr), cfg, nil)
+	w, l, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,5 +298,138 @@ func TestApplyCalibrationRecordsCurrentWireTransport(t *testing.T) {
 	autoFake.applyCalibration(win, 1388)
 	if !autoFake.calFakeTCP {
 		t.Fatal("transport=auto after switching should record calibration as fake-TCP")
+	}
+}
+
+// The new exit receives the handshake but never answers. Cancellation
+// must unblock the switch holding hsMu before WireClosed can be signaled.
+func TestFakeTCPShutdownDuringSwitch(t *testing.T) {
+	overUDP(t)
+	var closed atomic.Int32
+	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) {
+		return countedFirewallRule{closed: &closed}, nil
+	}
+	cfg := probeCfg()
+	cfg.Transport, cfg.Look, cfg.LookName = "faketcp", "tls", "example.org"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, silent, app := udpListen(t), udpListen(t), udpListen(t)
+	defer srv.Close()
+	defer silent.Close()
+	defer app.Close()
+	go NewServer(srv, startEcho(ctx, t), cfg).Run(ctx)
+	cli := NewMultiClient(app, []*net.UDPAddr{srv.LocalAddr().(*net.UDPAddr), silent.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	switched := make(chan error, 1)
+	go func() { switched <- cli.SwitchTo(1) }()
+	_ = silent.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := silent.ReadFromUDP(make([]byte, 2048)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-cli.WireClosed():
+	case <-time.After(time.Second):
+		t.Fatal("shutdown stuck behind the unanswered reconnect")
+	}
+	if err := <-switched; err == nil || closed.Load() != 2 {
+		t.Fatalf("switch error %v, released %d of 2 rules", err, closed.Load())
+	}
+}
+
+func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
+	overUDP(t)
+	cfg := probeCfg()
+	cfg.Transport, cfg.Paths = "faketcp", 4
+	srvCfg := cfg
+	srvCfg.Paths = 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, app := udpListen(t), udpListen(t)
+	defer srv.Close()
+	defer app.Close()
+	go NewServer(srv, startEcho(ctx, t), srvCfg).Run(ctx)
+	dial := dialFakeTCPWire
+	var calls, closed atomic.Int32
+	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) {
+		return countedFirewallRule{closed: &closed}, nil
+	}
+	ready := make(chan struct{})
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
+		switch calls.Add(1) {
+		case 1:
+			return dial(ctx, addr, wait, isn)
+		case 4:
+			close(ready)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+			return nil, errors.New("candidate timed out")
+		}
+	}
+	cli := NewClient(app, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
+	done := make(chan error, 1)
+	go func() { done <- cli.Start(ctx) }()
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("candidates did not all start: %v", <-done)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || closed.Load() != 1 {
+			t.Fatalf("Start returned %v and released %d rules", err, closed.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("candidate dials outlived cancellation")
+	}
+}
+
+func TestFakeTCPShutdownDuringProbe(t *testing.T) {
+	overUDP(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := probeCfg()
+	cfg.Transport = "auto"
+	srv, app := udpListen(t), udpListen(t)
+	defer srv.Close()
+	defer app.Close()
+	go NewServer(srv, startEcho(ctx, t), cfg).Run(ctx)
+	cli := NewClient(app, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
+	probing := make(chan struct{})
+	var calls atomic.Int32
+	dialFakeTCPWire = func(ctx context.Context, _ *net.UDPAddr, wait time.Duration, _ uint32) (wireConn, error) {
+		if calls.Add(1) == 1 {
+			close(probing)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+			return nil, errors.New("probe timed out")
+		}
+	}
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	go cli.probeFakeTCP()
+	select {
+	case <-probing:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not start")
+	}
+	cancel()
+	select {
+	case <-cli.WireClosed():
+	case <-time.After(time.Second):
+		t.Fatal("probe blocked wire cleanup")
+	}
+	cli.probeFakeTCP()
+	if calls.Load() != 1 {
+		t.Fatal("probe ran after shutdown")
 	}
 }

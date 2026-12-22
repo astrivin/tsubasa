@@ -187,7 +187,7 @@ func TestQUICLookHandshakeIsSentAgain(t *testing.T) {
 	}}
 	go log.run(ctx)
 	began := time.Now()
-	w, l, err := dialHandshake(log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
+	w, l, err := dialHandshake(t.Context(), log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
 	took := time.Since(began)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -236,7 +236,7 @@ func TestQUICLookAnswersNothingToStrangers(t *testing.T) {
 	} {
 		log := &wireLog{conn: udpListen(t), server: server}
 		go log.run(ctx)
-		_, _, err := dialHandshake(log.conn.LocalAddr().(*net.UDPAddr), c, nil)
+		_, _, err := dialHandshake(t.Context(), log.conn.LocalAddr().(*net.UDPAddr), c, nil)
 		if err == nil || !isTimeout(err) {
 			t.Fatalf("%s: dial: %v, want a timeout", name, err)
 		}
@@ -279,7 +279,7 @@ func TestQUICLookNeedsBothEnds(t *testing.T) {
 	srvConn := udpListen(t)
 	t.Cleanup(func() { srvConn.Close() })
 	go NewServer(srvConn, startEcho(ctx, t), probeCfg()).Run(ctx)
-	_, _, err := dialHandshake(srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
+	_, _, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
 	if err == nil || !isTimeout(err) || !strings.Contains(err.Error(), "no answer to the handshake") {
 		t.Fatalf("dial: %v", err)
 	}
@@ -573,7 +573,7 @@ func TestQUICLookConfig(t *testing.T) {
 	// And a dial that did not come by way of a client's start says so itself, at
 	// once, rather than send a handshake that asks for nothing.
 	began := time.Now()
-	if _, _, err := dialHandshake(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg, nil); err == nil || !strings.Contains(err.Error(), "server name") || time.Since(began) > time.Second {
+	if _, _, err := dialHandshake(t.Context(), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg, nil); err == nil || !strings.Contains(err.Error(), "server name") || time.Since(began) > time.Second {
 		t.Fatalf("a dial without a name to ask for: %v, after %v", err, time.Since(began))
 	}
 	// The look's bytes are in the size budget where the obfuscation's seventeen
@@ -604,7 +604,7 @@ func TestQUICLookPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 	srv.keys.look.Responder().Speak(2, 2) // a server that has stopped speaking version 1
 	go srv.Run(ctx)
 	began := time.Now()
-	_, _, err := dialHandshake(srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
+	_, _, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
 	if err == nil || !strings.Contains(err.Error(), "the peer speaks 2 to 2") {
 		t.Fatalf("dial: %v; want an error naming the versions the server speaks", err)
 	}
@@ -638,7 +638,7 @@ func TestQUICLookRefusedKeyGetsNoAnswer(t *testing.T) {
 	ccfg.PSK = gone
 	wlog := &wireLog{conn: udpListen(t), server: srvConn.LocalAddr().(*net.UDPAddr)}
 	go wlog.run(ctx)
-	if _, _, err := dialHandshake(wlog.conn.LocalAddr().(*net.UDPAddr), ccfg, nil); err == nil || !isTimeout(err) {
+	if _, _, err := dialHandshake(t.Context(), wlog.conn.LocalAddr().(*net.UDPAddr), ccfg, nil); err == nil || !isTimeout(err) {
 		t.Fatalf("dial under a refused key: %v, want a timeout", err)
 	}
 	if _, down := wlog.snapshot(); len(down) != 0 {
@@ -648,7 +648,7 @@ func TestQUICLookRefusedKeyGetsNoAnswer(t *testing.T) {
 		t.Errorf("server log does not say who and why:\n%s", got)
 	}
 	// The shared key is served as ever.
-	if w, _, err := dialHandshake(srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil); err != nil {
+	if w, _, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil); err != nil {
 		t.Fatalf("the shared key beside a refused one: %v", err)
 	} else {
 		w.Close()
@@ -756,7 +756,7 @@ func TestQUICLookAnnouncesWhatTheServerDoes(t *testing.T) {
 		scfg.Streams = streams
 		srvConn := udpListen(t)
 		go NewServer(srvConn, startEcho(ctx, t), scfg).Run(ctx)
-		w, l, err := dialHandshake(srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
+		w, l, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
 		if err != nil {
 			t.Fatalf("streams %v: dial: %v", streams, err)
 		}
@@ -1016,7 +1016,7 @@ func overUDP(t *testing.T) {
 	old := dialFakeTCPWire
 	oldFirewall := holdFakeTCPFirewall
 	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) { return io.NopCloser(strings.NewReader("")), nil }
-	dialFakeTCPWire = func(server *net.UDPAddr, _ time.Duration, _ uint32) (wireConn, error) {
+	dialFakeTCPWire = func(_ context.Context, server *net.UDPAddr, _ time.Duration, _ uint32) (wireConn, error) {
 		return net.DialUDP("udp", nil, server)
 	}
 	t.Cleanup(func() { dialFakeTCPWire, holdFakeTCPFirewall = old, oldFirewall })

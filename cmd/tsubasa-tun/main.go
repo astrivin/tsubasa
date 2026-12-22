@@ -327,9 +327,14 @@ func main() {
 	if err := conn.Start(ctx); err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
 	}
+	stopClient := func() {
+		stop()
+		<-conn.WireClosed()
+	}
 	if *metricsAddr != "" {
 		stop, err := metrics.Serve(*metricsAddr, conn.Stats, conn.Hops)
 		if err != nil {
+			stopClient()
 			log.Fatalf("tsubasa-tun: metrics: %v", err)
 		}
 		defer stop()
@@ -344,12 +349,14 @@ func main() {
 		}
 		revert, err := netcfg.SetupRoutes(cidrs, dev.Name(), servers)
 		if err != nil {
+			stopClient()
 			log.Fatalf("tsubasa-tun: route setup: %v", err)
 		}
 		defer revert()
 		log.Printf("tsubasa-tun: routing %v through %s", cidrs, dev.Name())
 	}
 	<-ctx.Done()
+	stopClient()
 }
 
 type tunServerOptions struct {

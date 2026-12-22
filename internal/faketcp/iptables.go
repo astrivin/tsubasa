@@ -5,6 +5,7 @@
 package faketcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,18 +16,51 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
-var iptablesExec = func(args ...string) ([]byte, error) {
-	return exec.Command("iptables", args...).CombinedOutput()
+// Cleanup runs after the client context has been cancelled. Give the
+// command its own limit, including time to wait for the xtables lock.
+func firewallCommand(name string) func(...string) ([]byte, error) {
+	return func(args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return out, err
+	}
 }
 
-var ip6tablesExec = func(args ...string) ([]byte, error) {
-	return exec.Command("ip6tables", args...).CombinedOutput()
-}
+var (
+	iptablesExec  = firewallCommand("iptables")
+	ip6tablesExec = firewallCommand("ip6tables")
+	nftExec       = firewallCommand("nft")
+)
 
-var nftExec = func(args ...string) ([]byte, error) {
-	return exec.Command("nft", args...).CombinedOutput()
+// Only retry deletion: each command identifies one private tag or table,
+// so even a timeout after a successful delete cannot affect another owner.
+func removeFirewallRule(run func(...string) ([]byte, error), name string, args ...string) error {
+	for attempt := 0; ; attempt++ {
+		out, err := run(args...)
+		if err == nil {
+			return nil
+		}
+		msg := strings.TrimSpace(string(out))
+		if name == "nft" && strings.Contains(msg, "No such file or directory") ||
+			name != "nft" && strings.Contains(msg, "Bad rule (does a matching rule exist in that chain?)") {
+			return nil
+		}
+		if attempt == 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.EAGAIN) ||
+			errors.Is(err, syscall.EINTR) || strings.Contains(msg, "xtables lock") || strings.Contains(msg, "Resource temporarily unavailable")) {
+			continue
+		}
+		return fmt.Errorf("faketcp: %s %s: %w: %s", name, strings.Join(args, " "), err, msg)
+	}
 }
 
 // A client rule follows its server, regardless of the local address or port.
@@ -135,11 +169,7 @@ func addRSTDrop(scope rstScope) (func() error, error) {
 		return nil, fmt.Errorf("faketcp: %s raw RST-drop (need CAP_NET_ADMIN/root): %w: %s", name, err, strings.TrimSpace(string(out)))
 	}
 	return func() error {
-		out, err := run(iptablesRSTArgs("-D", scope, tag)...)
-		if err != nil {
-			return fmt.Errorf("faketcp: remove %s RST-drop: %w: %s", name, err, strings.TrimSpace(string(out)))
-		}
-		return nil
+		return removeFirewallRule(run, name, iptablesRSTArgs("-D", scope, tag)...)
 	}, nil
 }
 
@@ -154,7 +184,7 @@ func addRSTDropNft(scope rstScope, table string) (func() error, error) {
 	if err := run("create", "table", "inet", table); err != nil {
 		return nil, err
 	}
-	remove := func() error { return run("delete", "table", "inet", table) }
+	remove := func() error { return removeFirewallRule(nftExec, "nft", "delete", "table", "inet", table) }
 	if err := run("add", "chain", "inet", table, "out", "{ type filter hook output priority -300; policy accept; }"); err != nil {
 		return nil, errors.Join(err, remove())
 	}

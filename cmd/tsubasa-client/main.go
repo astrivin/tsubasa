@@ -171,15 +171,21 @@ func main() {
 	if err := client.Start(ctx); err != nil {
 		log.Fatalf("tsubasa-client: %v", err)
 	}
+	stopClient := func() {
+		stop()
+		<-client.WireClosed()
+	}
 	if *metricsAddr != "" {
 		stop, err := metrics.Serve(*metricsAddr, client.Stats, client.Hops)
 		if err != nil {
+			stopClient()
 			log.Fatalf("tsubasa-client: metrics: %v", err)
 		}
 		defer stop()
 		log.Printf("tsubasa-client: metrics at http://%s/ (Prometheus at /metrics)", *metricsAddr)
 	}
 	<-ctx.Done()
+	stopClient()
 	if diag != nil {
 		diag.Flush() // retire the in-flight windows so the tail of the run counts
 		fmt.Print(diag.Snapshot().Render())
