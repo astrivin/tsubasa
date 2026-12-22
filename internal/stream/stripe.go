@@ -313,7 +313,7 @@ type stripe struct {
 	nextR int          // the next repair's index
 	ready []fec.Repair // repairs made ahead of their sending, the next first
 
-	fly    int // packets of it on their way: numbered at or above the settled mark of the report that last spoke of it
+	fly    int // members at or above the settled mark, excluding arrivals reported there
 	must   int // packets of it with something that has to arrive
 	repFly int // repairs on their way, likewise
 	// What the far end last said it holds of it (stripeCount): so many of
@@ -861,16 +861,18 @@ func binomRow(n int, q float64) []float64 {
 // watermark: which have reached it, and the bytes of those a stripe may yet
 // be rebuilt with.
 type recvStore struct {
-	base  uint64 // the watermark
-	slots []recvSlot
-	held  int // bytes kept
+	base    uint64 // the watermark
+	counted uint64 // settlement boundary at the previous report
+	slots   []recvSlot
+	held    int // bytes kept
 }
 
 type recvSlot struct {
-	got   bool
-	b     []byte
-	first uint64 // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
-	index int    // and its index there
+	got     bool
+	index   uint16 // member index, always below stripeMax
+	b       []byte
+	first   uint64  // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
+	pending *uint16 // counter to decrement once this arrival settles
 }
 
 // advance moves the watermark to w and forgets what is below it.
@@ -908,10 +910,37 @@ func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
 		r.slots = append(r.slots, recvSlot{})
 	}
 	if !r.slots[i].got {
-		r.slots[i] = recvSlot{true, b, first, index}
+		r.slots[i] = recvSlot{got: true, b: b, first: first, index: uint16(index)}
 		r.held += len(b)
 	}
 	return true
+}
+
+// Track only arrivals actually kept for a stripe. A late packet below
+// counted has already settled. Dropping a slot at the watermark also
+// retires its stripe, so its counter is no longer needed.
+func (r *recvStore) track(pn uint64, count *uint16) {
+	if pn < r.counted {
+		return
+	}
+	sl := r.slot(pn)
+	if sl != nil && sl.pending == nil {
+		sl.pending = count
+		(*count)++
+	}
+}
+
+// Sync once per report, including advances made while processing a batch.
+// Each slot is visited at most once, regardless of the number of reports.
+func (r *recvStore) syncCounts(settled uint64) {
+	for pn, end := max(r.counted, r.base), min(settled, r.base+uint64(len(r.slots))); pn < end; pn++ {
+		sl := &r.slots[pn-r.base]
+		if sl.pending != nil {
+			(*sl.pending)--
+			sl.pending = nil
+		}
+	}
+	r.counted = settled
 }
 
 // slot is what is known of packet pn, or nil: below the watermark, or not
@@ -929,11 +958,12 @@ func (r *recvStore) slot(pn uint64) *recvSlot {
 // all, and how far it spans, the repairs say: until one has come they are
 // not known (k is 0).
 type recvSet struct {
-	first, span uint64
-	k, e        int
-	got         int  // packets of it that arrived
-	whole       bool // every packet of it is here: arrived or rebuilt
-	repairs     []recvRepair
+	first, span                uint64
+	k, e                       int
+	got                        int  // packets of it that arrived
+	whole                      bool // every packet of it is here: arrived or rebuilt
+	aheadPackets, aheadRepairs uint16
+	repairs                    []recvRepair
 }
 
 type recvRepair struct {
@@ -1001,7 +1031,7 @@ func (c *Conn) findSet(first uint64) (int, bool) {
 }
 
 // onRepair takes a repair symbol and rebuilds what it can.
-func (c *Conn) onRepair(f *frame, now time.Time) {
+func (c *Conn) onRepair(pn uint64, f *frame, now time.Time) {
 	first, span, k := f.off, f.max, int(f.id)
 	c.repairsIn++
 	if first != 0 && first < c.store.base {
@@ -1024,6 +1054,7 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	if set.span != span || set.k != k || len(f.data) != set.e || len(set.repairs) >= 2*k+8 {
 		return
 	}
+	c.store.track(pn, &set.aheadRepairs)
 	set.repairs = append(set.repairs, recvRepair{f.seed, append([]byte(nil), f.data...)})
 	c.setTry(set, now)
 }
@@ -1034,7 +1065,7 @@ func (c *Conn) gather(set *recvSet) (have [][]byte, missing int) {
 	have = make([][]byte, set.k)
 	missing = set.k
 	for pn := set.first; pn <= set.first+set.span; pn++ {
-		if sl := c.store.slot(pn); sl != nil && sl.got && sl.first == set.first && sl.index < set.k && have[sl.index] == nil {
+		if sl := c.store.slot(pn); sl != nil && sl.got && sl.first == set.first && int(sl.index) < set.k && have[sl.index] == nil {
 			if sl.b == nil {
 				return nil, -1 // here, and not kept: nothing can be rebuilt with it
 			}

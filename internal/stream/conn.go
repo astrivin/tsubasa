@@ -683,7 +683,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	for nr < len(frames) && isReport(frames[nr].typ) {
 		nr++
 	}
-	c.onFrames(frames[:nr], now)
+	c.onFrames(0, frames[:nr], now)
 	if frames = frames[nr:]; pn == 0 {
 		return
 	}
@@ -720,7 +720,9 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 			return
 		}
 		if isMember {
-			c.setOf(of).got++
+			set := c.setOf(of)
+			set.got++
+			c.store.track(pn, &set.aheadPackets)
 		}
 	}
 	// The sender waits to hear of a number given up, and of one it was told
@@ -747,7 +749,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	if dup {
 		return
 	}
-	c.onFrames(frames, now)
+	c.onFrames(pn, frames, now)
 	if isMember && len(c.sets) > 0 {
 		c.setsOnData(of, now)
 	}
@@ -773,11 +775,11 @@ func (c *Conn) onRebuilt(b []byte, now time.Time) {
 		return
 	}
 	c.rebuilt++
-	c.onFrames(frames, now)
+	c.onFrames(pn, frames, now)
 }
 
 // onFrames acts on a packet's frames.
-func (c *Conn) onFrames(frames []frame, now time.Time) {
+func (c *Conn) onFrames(pn uint64, frames []frame, now time.Time) {
 	for i := range frames {
 		f := &frames[i]
 		switch f.typ {
@@ -791,7 +793,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				c.told = lossShare{share: float64(f.off) / float64(f.max), seen: int(min(f.max, lossSpan))}
 			}
 		case fRepair:
-			c.onRepair(f, now)
+			c.onRepair(pn, f, now)
 		case fDatagram:
 			if s := c.peerStream(f.id); s != nil {
 				if s.pushDatagram(append([]byte(nil), f.data...)) {
@@ -1354,7 +1356,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() && withData)) && !c.arr.topAt.IsZero() {
-		ack := c.appendSeen(c.appendReport(nil, now))
+		// Reserve room for the report envelope, SEEN and our packet header.
+		limit := maxPacket - 1 - uvLen(uint64(maxPacket)) - seenRoom - c.headLen - memberRoom
+		ack := c.appendSeen(c.appendReport(nil, now, limit))
 		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket) || (need > 0 && n+need > maxPacket-memberRoom) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the

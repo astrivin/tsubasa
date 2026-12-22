@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func parsePacket(p []byte) (uint64, uint64, []frame, error) {
@@ -171,4 +172,56 @@ func FuzzParsePacket(f *testing.F) {
 	p := reportPart(nil, appendTally(nil, &tally{largest: 9, delay: 7, settled: 8, next: 3, bytes: 5000, stripes: []heldStripe{{first: 1, packets: 2}}}))
 	f.Add(binary.AppendUvarint(binary.AppendUvarint(p, 1), 0))
 	f.Fuzz(func(t *testing.T, b []byte) { _, _, _, _ = parsePacket(b) })
+}
+
+func appendTally(b []byte, t *tally) []byte { return appendTallyLimit(b, t, 1<<20) }
+
+func TestTallyOverlapEncoding(t *testing.T) {
+	msg := &tally{largest: 5000, settled: 3000, next: 1, ahead: 100000, bytes: 200000, stripes: []heldStripe{
+		{first: 1, packets: 13, repairs: 4, aheadRepairs: 3},
+		{first: 2900, packets: 256, repairs: 1024, aheadPackets: 220, aheadRepairs: 500},
+		{first: 4000, packets: 31, repairs: 1, aheadPackets: 31, aheadRepairs: 1},
+	}}
+	b := appendTally(nil, msg)
+	r := &reader{b: b[1:]}
+	if got := readTally(r); !reflect.DeepEqual(got, msg) || len(r.b) > 0 {
+		t.Fatalf("round trip: %+v", got)
+	}
+	for n := 1; n < len(b); n++ {
+		if readTally(&reader{b: b[1:n]}) != nil {
+			t.Errorf("accepted truncated tally at %d", n)
+		}
+	}
+	for _, h := range []heldStripe{
+		{first: 1, packets: 1, aheadPackets: 2},
+		{first: 1, repairs: 1, aheadRepairs: 2},
+	} {
+		msg.stripes = []heldStripe{h}
+		if readTally(&reader{b: appendTally(nil, msg)[1:]}) != nil {
+			t.Fatal("overlap exceeds received count")
+		}
+	}
+}
+
+func TestReportBudgetAtMinimumMTU(t *testing.T) {
+	var pkt []byte
+	c := newConn(Config{Send: func(b []byte) error { pkt = b; return nil }, Arrived: func() (uint64, uint64) { return 200, 512 }})
+	now := time.Now()
+	c.arr = arrivals{top: 100000, topAt: now, settled: 60000, ahead: 100000, bytes: 200000}
+	for i := 0; i < maxStripesNamed; i++ {
+		set := c.setOf(1 + uint64(i)*1500)
+		set.got = 200
+		set.repairs = make([]recvRepair, 200)
+		set.aheadRepairs = 180
+	}
+	c.ackNow = true
+	c.sendPacket(now, minPacketBytes, false)
+	_, _, fs, err := parsePacket(pkt)
+	if err != nil || len(pkt) > minPacketBytes || len(fs) < 1 {
+		t.Fatalf("report of %d bytes: %v", len(pkt), err)
+	}
+	report := fs[0].tally
+	if report == nil || !report.more || len(report.stripes) == 0 || len(report.stripes) >= maxStripesNamed || report.stripes[0].first != 1 {
+		t.Fatalf("truncated report: %+v", report)
+	}
 }

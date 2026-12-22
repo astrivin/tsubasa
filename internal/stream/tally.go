@@ -31,6 +31,9 @@ const (
 	lateSpan = 512
 	// maxStripesNamed is how many stripes one report speaks of, the oldest.
 	maxStripesNamed = 32
+	// Wire radices. The low digits are the total counts held.
+	packetBase = 257
+	repairBase = 1025
 )
 
 // tally is what a report says.
@@ -52,30 +55,33 @@ type tally struct {
 // heldStripe is what a report says of one stripe: whole, or how many of its
 // packets are held and how many repairs.
 type heldStripe struct {
-	first            uint64
-	whole            bool
-	packets, repairs int
+	first                      uint64
+	whole                      bool
+	aheadPackets, aheadRepairs uint16 // held at or above settled
+	packets, repairs           int
 }
 
-// appendTally writes a report.
+// appendTallyLimit writes the oldest stripes that fit in the packet budget.
 //
 //	TALLY  = 0x0D | largest uv | delay uv | largest+1-settled uv | largest+1-next uv |
 //	         missing uv | bytes uv | ahead uv | 2n+more uv | n stripes
 //	stripe = gap uv | 0                        whole
-//	       | gap uv | packets+1 uv | repairs uv
+//	       | gap uv | 1+packets+257*aheadPackets uv | repairs+1025*aheadRepairs uv
+//
+// Counts above the boundary are implicit for a stripe starting there or
+// later. All its members and repairs are above it.
 //
 // gap is largest less the stripe's first packet for the first stripe, and
 // for the others the first packet less that of the stripe before.
-func appendTally(b []byte, t *tally) []byte {
+func appendTallyLimit(b []byte, t *tally, limit int) []byte {
 	b = putUv(putUv(putUv(putUv(append(b, fTally), t.largest), t.delay), t.largest+1-t.settled), t.largest+1-t.next)
 	b = putUv(putUv(putUv(b, t.missing), t.bytes), t.ahead)
-	n := uint64(len(t.stripes)) << 1
-	if t.more {
-		n |= 1
-	}
-	b = putUv(b, n)
+	count := len(b)
+	b = append(b, 0) // 2*maxStripesNamed+1 fits in one byte
+	more := t.more
 	prev := t.largest
 	for i, s := range t.stripes {
+		start := len(b)
 		if i == 0 {
 			b = putUv(b, prev-s.first)
 		} else {
@@ -85,8 +91,22 @@ func appendTally(b []byte, t *tally) []byte {
 		if s.whole {
 			b = append(b, 0)
 		} else {
-			b = putUv(putUv(b, uint64(s.packets)+1), uint64(s.repairs))
+			p, r := uint64(s.packets)+1, uint64(s.repairs)
+			if s.first < t.settled {
+				p += packetBase * uint64(s.aheadPackets)
+				r += repairBase * uint64(s.aheadRepairs)
+			}
+			b = putUv(putUv(b, p), r)
 		}
+		if len(b) > limit {
+			b = b[:start]
+			more = true
+			break
+		}
+		b[count] += 2
+	}
+	if more {
+		b[count]++
 	}
 	return b
 }
@@ -102,6 +122,10 @@ func readTally(r *reader) *tally {
 	}
 	t.settled, t.next, t.more = t.largest+1-settled, t.largest+1-next, n&1 != 0
 	prev := t.largest
+	if n>>1 > 0 {
+		t.stripes = make([]heldStripe, 0, n>>1)
+	}
+	var ahead uint64
 	for i := uint64(0); i < n>>1; i++ {
 		gap := r.uv()
 		s := heldStripe{}
@@ -118,10 +142,20 @@ func readTally(r *reader) *tally {
 			s.whole = true
 		} else {
 			rep := r.uv()
-			if st-1 > stripeMax || rep > 4*stripeMax {
+			p, repairs := (st-1)%packetBase, rep%repairBase
+			ap, ar := (st-1)/packetBase, rep/repairBase
+			if s.first >= t.settled {
+				if ap != 0 || ar != 0 {
+					return nil
+				}
+				ap, ar = p, repairs
+			}
+			ahead += ap + ar
+			if ap > p || ar > repairs || ahead > t.ahead || ahead > settled {
 				return nil
 			}
-			s.packets, s.repairs = int(st-1), int(rep)
+			s.packets, s.repairs = int(p), int(repairs)
+			s.aheadPackets, s.aheadRepairs = uint16(ap), uint16(ar)
 		}
 		if r.err != nil || s.first == 0 {
 			return nil
@@ -288,9 +322,10 @@ func (c *Conn) recvNext() uint64 {
 }
 
 // appendReport writes the report as it stands at now.
-func (c *Conn) appendReport(b []byte, now time.Time) []byte {
+func (c *Conn) appendReport(b []byte, now time.Time, limit int) []byte {
 	a := &c.arr
 	a.settle(now)
+	c.store.syncCounts(a.settled)
 	// The watermark may be ahead of all that has arrived: a packet that
 	// brought it and could not be kept. The report says no more than next's
 	// place among what did arrive.
@@ -302,10 +337,14 @@ func (c *Conn) appendReport(b []byte, now time.Time) []byte {
 	t.more = n < len(c.sets)
 	var named [maxStripesNamed]heldStripe
 	for i, set := range c.sets[:n] {
-		named[i] = heldStripe{set.first, set.whole, set.got, len(set.repairs)}
+		named[i] = heldStripe{
+			first: set.first, whole: set.whole,
+			packets: set.got, repairs: len(set.repairs),
+			aheadPackets: set.aheadPackets, aheadRepairs: set.aheadRepairs,
+		}
 	}
 	t.stripes = named[:n]
-	return appendTally(b, &t)
+	return appendTallyLimit(b, &t, limit)
 }
 
 // ---- the sender's reading of it ----
@@ -326,6 +365,44 @@ func (c *Conn) sent(pn uint64) *sentPacket {
 	return c.unacked[pn-c.unacked[0].pn]
 }
 
+// Each side of the boundary must have enough packets for the counts in
+// the report. Check before advancing the connection or releasing a member.
+func fitsCounts(sent []*sentPacket, total int, ahead uint16, settled, largest uint64) bool {
+	n := total - int(ahead)
+	if n < 0 || total > len(sent) || (n > 0 && sent[n-1].pn >= settled) {
+		return false
+	}
+	if ahead == 0 {
+		return true
+	}
+	hi := len(sent)
+	if sent[hi-1].pn > largest {
+		hi = sort.Search(hi, func(i int) bool { return sent[i].pn > largest })
+	}
+	return hi >= int(ahead) && sent[hi-int(ahead)].pn >= settled
+}
+
+func (c *Conn) validCounts(t *tally) bool {
+	stripes := c.stripes
+	for _, h := range t.stripes {
+		if h.whole {
+			continue
+		}
+		for len(stripes) > 0 && stripes[0].first < h.first {
+			stripes = stripes[1:]
+		}
+		if len(stripes) == 0 {
+			break
+		}
+		s := stripes[0]
+		if s.first == h.first && !s.done && (!fitsCounts(s.members, h.packets, h.aheadPackets, t.settled, t.largest) ||
+			!fitsCounts(s.reps, h.repairs, h.aheadRepairs, t.settled, t.largest)) {
+			return false
+		}
+	}
+	return true
+}
+
 // onTally takes a report: everything the sender knows of what became of
 // its packets.
 func (c *Conn) onTally(t *tally, now time.Time) {
@@ -336,6 +413,9 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 	was := c.far
 	if t.bytes < was.bytes || t.settled < was.settled || t.next < was.next || t.largest < was.largest {
 		return // older than one heard already
+	}
+	if !c.validCounts(t) {
+		return
 	}
 	c.far = farState{t.largest, t.settled, t.next, t.bytes, t.ahead, t.missing}
 	// What has arrived, by the far end's count of bytes.
@@ -467,11 +547,11 @@ func (c *Conn) stripesHeld(t *tally, now time.Time) {
 					c.stripeWhole(s)
 				}
 			} else {
-				c.stripeCount(s, named[0].packets, named[0].repairs, t.settled)
+				c.stripeCount(s, named[0], t.settled)
 			}
 		case s.first < t.settled && (!t.more || s.first < last):
 			below := sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= t.next })
-			c.stripeCount(s, below, 0, t.settled)
+			c.stripeCount(s, heldStripe{packets: below}, t.settled)
 		}
 	}
 	// A report cut short that speaks of stripes this end is done with was
@@ -487,18 +567,18 @@ func (c *Conn) stripesHeld(t *tally, now time.Time) {
 	}
 }
 
-// stripeCount sets what the far end holds of a stripe, by a report whose
-// settled mark is settled: the packets and repairs of it numbered from there
-// up are on their way still, for all the sender knows.
-func (c *Conn) stripeCount(s *stripe, packets, repairs int, settled uint64) {
-	s.got, s.repGot = min(packets, s.k), repairs
+// A packet above settled may already be held. Count it just once,
+// including when repairs of an old stripe arrive among newer data.
+func (c *Conn) stripeCount(s *stripe, h heldStripe, settled uint64) {
+	fly := len(s.members) - sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= settled }) - int(h.aheadPackets)
+	repFly := len(s.reps) - sort.Search(len(s.reps), func(i int) bool { return s.reps[i].pn >= settled }) - int(h.aheadRepairs)
+	s.got, s.repGot = h.packets, h.repairs
+	s.fly, s.repFly = fly, repFly
 	if s.got == s.k {
 		for _, p := range s.members {
 			c.memberIn(p)
 		}
 	}
-	s.fly = len(s.members) - sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= settled })
-	s.repFly = len(s.reps) - sort.Search(len(s.reps), func(i int) bool { return s.reps[i].pn >= settled })
 	c.touch(s)
 }
 

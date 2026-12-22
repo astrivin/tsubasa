@@ -1210,7 +1210,7 @@ func TestAStripeHeldByItsCountAcknowledgesWhatItCarried(t *testing.T) {
 	}
 	h := newHand(t, false)
 	p0, p1 := &sentPacket{pn: 1}, &sentPacket{pn: 2}
-	h.a.stripeCount(&stripe{first: 1, k: 2, closed: true, members: []*sentPacket{p0, p1}}, 1, 0, 3)
+	h.a.stripeCount(&stripe{first: 1, k: 2, closed: true, members: []*sentPacket{p0, p1}}, heldStripe{packets: 1}, 3)
 	if p0.in || p1.in {
 		t.Fatal("a count of one of two packets took a packet to be there")
 	}
