@@ -332,7 +332,9 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 func NewCarriedClientVia(app PacketIO, relays []*net.UDPAddr, hop, cfg Config, keepalive time.Duration) *Client {
 	port := NewCarryPort()
 	c := NewCarriedClient(app, port, cfg, keepalive)
-	hop.OnSession = nil // the session with the relay is not the one streams are of
+	// Streams and their rate negotiation belong to the session inside the chain.
+	hop.OnSession = nil
+	hop.UploadRate, hop.DownloadRate = 0, 0
 	c.chain = NewPacketClient(port, relays, hop, keepalive)
 	return c
 }

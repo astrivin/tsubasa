@@ -2117,21 +2117,25 @@ func (c *Client) Start(ctx context.Context) error {
 			c.hsCtx = nil
 			c.closeFakeTCPFirewall()
 			c.hsMu.Unlock()
-			if c.chain != nil && ctx.Err() != nil {
-				if ch := c.chain.WireClosed(); ch != nil {
-					<-ch
-				}
-			}
 			c.started.Store(false)
 			close(done)
 			close(wireDone)
 		}
 	}()
 	if c.chain != nil {
-		// The chain first: the session's handshake goes through it.
-		if err := c.chain.Start(ctx); err != nil {
+		// The exit can reject the inner session while ctx is still live.
+		// Release our hop before reporting that this client's wire is closed.
+		hopCtx, stopHop := context.WithCancel(ctx)
+		if err := c.chain.Start(hopCtx); err != nil {
+			stopHop()
 			return err
 		}
+		defer func() {
+			if !started {
+				stopHop()
+				<-c.chain.WireClosed()
+			}
+		}()
 	}
 	backoff := 200 * time.Millisecond
 	for {
