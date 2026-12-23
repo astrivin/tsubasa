@@ -823,6 +823,43 @@ func TestClosingStopsThePeersSending(t *testing.T) {
 	}
 }
 
+// The last packet of an abandoned download can be the one that triggers
+// RESET. No later packet will tell the receiver how much credit to return.
+func TestCloseReturnsCreditForLastPacket(t *testing.T) {
+	h := newHand(t, false)
+	cfg := h.a.cfg
+	cfg.ConnWindow, cfg.StreamWindow = 8<<10, 0 // one KiB renews the window
+	h.a = newConn(cfg)
+	s, _ := h.a.Open("x:1")
+	h.trip(nil, nil)
+	peer := h.peer()
+	_ = s.Close()
+	_, _ = peer.Write(make([]byte, 1024))
+	_ = peer.CloseWrite()
+	h.trip(nil, nil)
+	h.trip(nil, nil)
+	if h.b.connSent != 1024 || h.b.creditLeft() != cfg.ConnWindow {
+		t.Fatalf("sent %d, credit left %d, want %d", h.b.connSent, h.b.creditLeft(), cfg.ConnWindow)
+	}
+}
+
+func TestCloseReturnsCreditOnceAcrossGaps(t *testing.T) {
+	c := newConn(Config{Client: true})
+	s, _ := c.Open("x:1")
+	c.onStreamData(s, 0, []byte("a"), false)
+	_ = s.Close()
+	c.onStreamData(s, 3, []byte("d"), false) // triggers RESET ahead of a gap
+	c.onStreamData(s, 1, []byte("bc"), false)
+	if !s.resetSent || c.connRecvd != 4 || s.consumed != 4 {
+		t.Fatalf("reset %v, received %d, consumed %d, want 4 bytes", s.resetSent, c.connRecvd, s.consumed)
+	}
+	c.onStreamData(s, 3, []byte("d"), false)
+	c.onStreamData(s, 4, []byte("e"), true)
+	if c.connRecvd != 5 || s.consumed != 5 {
+		t.Fatalf("received %d, consumed %d, want 5 bytes", c.connRecvd, s.consumed)
+	}
+}
+
 // Pieces of a stream that overlap, repeat and arrive in any order come out as
 // the stream, once.
 func TestReassemblyOfOverlappingPieces(t *testing.T) {
