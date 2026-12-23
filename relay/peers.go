@@ -175,7 +175,7 @@ func newKeyring(cfg Config) *keyring {
 	k.syn = newSynGate(psks)
 	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapStreamRate | crypto.CapExactTally // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapStreamRate | crypto.CapRateOnOpen | crypto.CapExactTally // a server takes streams only when told to
 	}
 	k.resp.Announce(caps)
 	if cfg.Look != "" {

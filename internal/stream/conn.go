@@ -37,6 +37,7 @@ import (
 type Config struct {
 	// Wire extensions must be negotiated by the tunnel before use.
 	ExactTally, StreamRate   bool
+	RateOnce                 bool  // peer accepts STREAM_RATE only in packet one
 	UploadRate, DownloadRate int64 // bits/s, zero leaves pacing to the path
 
 	// Client opens streams; the other end accepts them. (Stream numbers: odd
@@ -201,10 +202,11 @@ type Conn struct {
 	closed  bool
 
 	// Everything below belongs to the connection's goroutine.
-	pn      uint64
-	unacked []*sentPacket // the numbered packets sent, from the far end's settled mark up, in order
-	listed  int           // their bytes
-	settled uint64        // the bytes of those that were below it
+	pn        uint64
+	rateAcked bool          // the peer has received our fixed download request
+	unacked   []*sentPacket // the numbered packets sent, from the far end's settled mark up, in order
+	listed    int           // their bytes
+	settled   uint64        // the bytes of those that were below it
 
 	// The path's account, as the turn under way found it (look): pv.InFlight
 	// with what this turn has sent since added. fated and lostSeen are its
@@ -856,7 +858,7 @@ func (c *Conn) onFrames(pn uint64, frames []frame, now time.Time) {
 				}
 			}
 		case fStreamRate:
-			if !c.cfg.Client && c.cfg.StreamRate && c.fixed == 0 {
+			if !c.cfg.Client && c.cfg.StreamRate && c.fixed == 0 && (pn == 1 || !c.cfg.RateOnce) {
 				c.fixed = float64(f.max) / 8
 				c.burstLeft = 0
 				c.fixedView(&c.pv)
@@ -1051,6 +1053,8 @@ func (c *Conn) Wake() { c.signal() }
 func (c *Conn) onFramesAcked(p *sentPacket) {
 	for _, f := range p.frames {
 		switch f.typ {
+		case fStreamRate:
+			c.rateAcked = true
 		case fStream:
 			if s := c.stream(f.id); s != nil {
 				s.mu.Lock()
@@ -1644,11 +1648,24 @@ func (c *Conn) free() uint64 {
 // creditLeft is what the peer lets this end send, in all, and is unsent.
 func (c *Conn) creditLeft() uint64 { return c.connPeerMax - min(c.connSent, c.connPeerMax) }
 
+// An OPEN can overtake the first packet. Until the rate is acknowledged,
+// include it before the first OPEN of each packet that carries one.
+func (c *Conn) withRate(b []byte, frames []sentFrame) ([]byte, []sentFrame) {
+	if c.rateAcked || !c.cfg.Client || !c.cfg.StreamRate || c.cfg.DownloadRate <= 0 || (c.cfg.RateOnce && c.pn != 1) {
+		return b, frames
+	}
+	for _, f := range frames {
+		if f.typ == fStreamRate {
+			return b, frames
+		}
+	}
+	return putUv(append(b, fStreamRate), uint64(c.cfg.DownloadRate)), append(frames, sentFrame{typ: fStreamRate})
+}
+
 // fill adds control frames, then data, to the packet.
 func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
-	if c.pn == 1 && c.cfg.Client && c.cfg.StreamRate && c.cfg.DownloadRate > 0 {
-		b = putUv(append(b, fStreamRate), uint64(c.cfg.DownloadRate))
-		frames = append(frames, sentFrame{typ: fStreamRate})
+	if c.pn == 1 {
+		b, frames = c.withRate(b, frames)
 	}
 	// This end's windows, where they are not the usual, go with the first
 	// packet it has occasion to build: by themselves if nothing else does.
@@ -1704,9 +1721,10 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 		return b, frames
 	}
 	if s.local && !s.openSent {
-		if nb := appendOpen(b, s.id, s.addr); len(nb)+streamFrameOverhead < maxPacket {
+		header, next := c.withRate(b, frames)
+		if nb := appendOpen(header, s.id, s.addr); len(nb)+streamFrameOverhead < maxPacket {
 			b = nb
-			frames = append(frames, sentFrame{typ: fOpen, id: s.id})
+			frames = append(next, sentFrame{typ: fOpen, id: s.id})
 			s.openSent = true
 		} else {
 			return b, frames

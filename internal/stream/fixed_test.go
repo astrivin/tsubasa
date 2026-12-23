@@ -54,3 +54,62 @@ func TestFixedRequestRecoveredAndBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestFixedRateFollowsEarlyOpensUntilConfirmed(t *testing.T) {
+	h := newHand(t, false)
+	h.a.cfg.StreamRate, h.b.cfg.StreamRate = true, true
+	h.a.cfg.DownloadRate = 100e6
+	h.a.Open("first:1")
+	h.a.sendPacket(h.now, 1300, true)
+	h.a.Open("second:2")
+	h.a.Open("third:3")
+	h.a.sendPacket(h.now, 1300, true)
+	check := func(b []byte, want int) {
+		t.Helper()
+		_, _, frames, err := parsePacket(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rates := 0
+		for _, f := range frames {
+			if f.typ == fStreamRate {
+				rates++
+			}
+			if f.typ == fOpen && rates != want {
+				t.Fatalf("got %d rate frames before OPEN, want %d", rates, want)
+			}
+		}
+		if rates != want {
+			t.Fatalf("got %d rate frames, want %d", rates, want)
+		}
+	}
+	check(h.ab[1], 1)
+	h.b.onPacket(h.ab[1], h.now)
+	if h.b.fixed != 100e6/8 {
+		t.Fatalf("first response would use %v bytes/s", h.b.fixed)
+	}
+	h.b.onPacket(h.ab[0], h.now)
+	h.wait(10 * time.Millisecond)
+	h.turn(h.b)
+	h.deliver(h.a, nil)
+	h.a.Open("later:4")
+	h.a.sendPacket(h.now, 1300, true)
+	check(h.ab[2], 0)
+}
+
+func TestFixedRateFirstPacketOnlyForOlderPeer(t *testing.T) {
+	h := newHand(t, false)
+	h.a.cfg.StreamRate, h.a.cfg.RateOnce = true, true
+	h.a.cfg.DownloadRate = 100e6
+	for i := 0; i < 2; i++ {
+		h.a.Open("test:1")
+		h.a.sendPacket(h.now, 1300, true)
+		_, _, frames, err := parsePacket(h.ab[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (frames[0].typ == fStreamRate) != (i == 0) {
+			t.Fatalf("unexpected rate on packet %d", i+1)
+		}
+	}
+}

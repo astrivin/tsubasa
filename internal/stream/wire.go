@@ -29,7 +29,7 @@ import (
 //	TALLY   = 0x0D | ... (tally.go)
 //	WINDOWS = 0x0E | stream uv | conn uv
 //	GONE    = 0x0F
-//	STREAM_RATE = 0x10 | bits-per-second uv (first client packet only)
+//	STREAM_RATE = 0x10 | bits-per-second uv (first client packet and early OPENs until acknowledged)
 //	TALLY_EXACT = 0x11 | ... (tally.go)
 //
 // (uv: an unsigned varint.) below is how far under pn the sender's watermark
@@ -244,6 +244,7 @@ func isReport(typ byte) bool { return typ == fTally || typ == fTallyExact || typ
 func parseFrames(r *reader, out []frame, pn uint64) ([]frame, error) {
 	reports := pn == 0
 	start := len(out)
+	seenRate := false
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
 		if isReport(f.typ) != reports {
@@ -262,9 +263,13 @@ func parseFrames(r *reader, out []frame, pn uint64) ([]frame, error) {
 			f.data = r.bytes(int(n))
 		case fStreamRate:
 			f.max = r.uv()
-			if pn != 1 || len(out) != start || f.max == 0 || f.max > MaxFixedRate {
+			// After packet one the only valid repeat is immediately before OPEN.
+			beforeOpen := len(r.b) != 0 && r.b[0] == fOpen
+			if seenRate || f.max == 0 || f.max > MaxFixedRate ||
+				(pn == 1 && len(out) != start) || (pn != 1 && !beforeOpen) {
 				return nil, errors.New("stream: invalid rate request")
 			}
+			seenRate = true
 		case fMaxData, fWindows:
 			f.id = r.uv()
 			f.max = r.uv()

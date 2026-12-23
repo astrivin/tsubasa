@@ -129,6 +129,7 @@ Version 2 defines these capabilities:
 | 6 | hops | the end is a relay with hops beyond it, and says how they are doing when asked (5.7). A responder's to announce; an initiator asks only one that has |
 | 7 | exact tally (fork) | stream reports include the number of arrivals still above the settlement boundary |
 | 8 | stream rate (fork) | the client may request a fixed download rate on a stream connection |
+| 9 | rate on OPEN (fork) | with bit 8, the client may repeat the rate before an early OPEN |
 
 Bits 7 and 8 are independent extensions of this fork. Each requires streams
 and both ends announcing that bit. Without bit 7 both ends use the standard
@@ -258,8 +259,12 @@ version 1, and are not used.)
 
 Inside a STREAM packet, the client may request a fixed download target with
 `STREAM_RATE = 0x10 | bits-per-second (unsigned varint)`. This type belongs
-to the inner stream layer. It may appear only as the first frame after the
-packet number and watermark in client packet 1. The value must be positive
+to the inner stream layer. It goes first after the packet number and
+watermark in client packet 1. When both ends also announce bit 9, the client
+repeats the same value immediately before the first OPEN in a later packet
+until delivery of a rate frame is confirmed. This lets the server pace a
+response even when that OPEN arrives first. A packet carries at most one
+rate frame. The value must be positive
 and at most 10¹² bit/s. Omit it for automatic download pacing.
 
 The usual stripe protects the request together with OPEN. The server applies

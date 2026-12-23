@@ -134,6 +134,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 			Client:       false,
 			ExactTally:   ss.link.Has(crypto.CapExactTally),
 			StreamRate:   ss.link.Has(crypto.CapStreamRate),
+			RateOnce:     !ss.link.Has(crypto.CapRateOnOpen),
 			Send:         func(p []byte, filler bool) error { return s.sendStream(st, token, p, filler) },
 			SendBatch:    sendBatch,
 			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },
@@ -442,11 +443,18 @@ func (s *Server) closeStreams() {
 // clientStreams is a client's stream connection, bound to the server it was
 // made with.
 type clientStreams struct {
-	conn   *rstream.Conn
-	token  uint32
-	server string
-	exact  bool
-	path   streamPath
+	conn       *rstream.Conn
+	token      uint32
+	server     string
+	exact      bool
+	repeatRate bool
+	path       streamPath
+}
+
+// A re-handshake can reach a different build at the same address.
+func (cs *clientStreams) compatible(server string, l *link.Link) bool {
+	return cs.server == server && l.Has(crypto.CapStream) && cs.exact == l.Has(crypto.CapExactTally) &&
+		(!cs.repeatRate || l.Has(crypto.CapRateOnOpen))
 }
 
 // streamPath is the account of the path a stream connection's packets go
@@ -580,7 +588,7 @@ func (c *Client) streamConn(need crypto.Caps) *clientStreams {
 		case <-c.streams.conn.Done():
 			c.streams = nil
 		default:
-			if c.streams.server == server && c.streams.exact == exact {
+			if c.streams.compatible(server, l) {
 				return c.streams
 			}
 			c.streams.conn.Close() // another server knows nothing of these streams
@@ -591,11 +599,13 @@ func (c *Client) streamConn(need crypto.Caps) *clientStreams {
 	if _, err := rand.Read(tb[:]); err != nil {
 		return nil
 	}
-	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server, exact: exact}
+	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server, exact: exact,
+		repeatRate: c.cfg.DownloadRate > 0 && l.Has(crypto.CapRateOnOpen)}
 	cs.conn = rstream.New(rstream.Config{
 		Client:      true,
 		ExactTally:  exact,
 		StreamRate:  l.Has(crypto.CapStreamRate),
+		RateOnce:    !cs.repeatRate,
 		Send:        func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
 		MaxPacket:   c.maxStreamPacket,
 		Overhead:    l.StreamOverhead(),
@@ -642,7 +652,7 @@ func (c *Client) maxStreamPacket() int {
 
 func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	c.mu.Lock()
-	if c.link == nil || c.sessionOf != cs.server {
+	if c.link == nil || !cs.compatible(c.sessionOf, c.link) {
 		c.mu.Unlock()
 		return ErrNoStreams
 	}
@@ -683,7 +693,7 @@ func (c *Client) onStream(ev link.Event) {
 func (c *Client) streamsAfterHandshake(server string, l *link.Link) {
 	c.streamMu.Lock()
 	cs := c.streams
-	keep := cs != nil && cs.server == server && l.Has(crypto.CapStream) && cs.exact == l.Has(crypto.CapExactTally)
+	keep := cs != nil && cs.compatible(server, l)
 	if !keep {
 		c.streams = nil
 	}
