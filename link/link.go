@@ -366,6 +366,25 @@ func (l *Link) MaxWire() int {
 func (l *Link) SetWindow(win sizing.Window, maxWire int) error {
 	l.pmu.Lock()
 	defer l.pmu.Unlock()
+	return l.setWindowLocked(win, maxWire)
+}
+
+// LowerWireLimit tightens a transport ceiling for the life of this link.
+// Future calibration and peer updates must respect the new route too.
+func (l *Link) LowerWireLimit(limit int) bool {
+	l.pmu.Lock()
+	defer l.pmu.Unlock()
+	if limit <= 0 || limit >= l.baseMaxWire {
+		return false
+	}
+	if err := l.setWindowLocked(l.p.Win, limit); err != nil {
+		return false
+	}
+	l.wireLimit = limit
+	return true
+}
+
+func (l *Link) setWindowLocked(win sizing.Window, maxWire int) error {
 	baseMaxWire := l.baseMaxWire
 	if maxWire > 0 {
 		baseMaxWire = maxWire

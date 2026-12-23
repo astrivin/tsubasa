@@ -117,6 +117,7 @@ type Config struct {
 	noPQ     bool                                      // tests: do not announce the post-quantum exchange
 	judgeOn  int                                       // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own
 	wayOutOf func(server *net.UDPAddr) (net.IP, error) // tests: the local address a socket to server would have
+	mtuOf    func(*net.UDPAddr) int                    // tests: route size after a send error
 	carry    *CarryPort                                // the session's wire is a channel of a chain, not a socket (NewCarriedClient)
 	bare     bool                                      // this end carries for others, and takes bare payloads to carry (crypto.CapCarry)
 	relays   bool                                      // this end is a chain's relay: it says how the hops beyond it are doing (crypto.CapHops)
@@ -642,6 +643,7 @@ func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byt
 
 type serverSession struct {
 	link *link.Link
+	mtu  mtuRefresh
 
 	sent     atomic.Uint64 // packets from the upstream sent on to the client
 	sentSeen uint64        // and as the reaper last saw it
@@ -1969,6 +1971,7 @@ type Client struct {
 	mu        sync.Mutex
 	serverIdx int
 	stopping  bool // block new streams before closing the existing ones
+	mtu       mtuRefresh
 	tun       wireConn
 	link      *link.Link
 	lastHS    time.Time
@@ -3162,6 +3165,7 @@ func (c *Client) install(d dialed) {
 	}
 	c.sessionOf = server.String()
 	c.tun, c.link, c.lastHS = tun, l, now
+	c.mtu.last.Store(0)
 	c.mu.Unlock()
 	if replayErr != nil {
 		c.cfg.logf("replay shape: %v", replayErr)

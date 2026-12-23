@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -161,6 +162,34 @@ func fakeTCPBudget(maxWire, mtu int, ipv6 bool) (wire, hello int) {
 	}
 	wire = min(maxWire, mtu-headers)
 	return wire, wire
+}
+
+// All streams of a session share the same route. Only a failed data write
+// triggers a lookup, at most once per second even on a busy connection.
+type mtuRefresh struct{ last atomic.Int64 }
+
+func (r *mtuRefresh) shrink(cfg *Config, l *link.Link, peer *net.UDPAddr, failed int) {
+	now, last := time.Now().UnixNano(), r.last.Load()
+	if peer == nil || (now >= last && now-last < int64(time.Second)) || !r.last.CompareAndSwap(last, now) {
+		return
+	}
+	var mtu int
+	if cfg.mtuOf != nil {
+		mtu = cfg.mtuOf(peer)
+	} else if sock, err := cfg.dialUDP(peer); err == nil {
+		mtu = routeMTU(sock) // route lookup only, no datagram sent
+		_ = sock.Close()
+	}
+	limit, _ := fakeTCPBudget(l.MaxWire(), mtu, peer.IP.To4() == nil)
+	if mtu <= 0 || limit >= failed {
+		// The route cache may still report the old MTU. Try the IPv6
+		// minimum once, without guessing ever smaller sizes.
+		limit = mimic.MinTLSSegment
+	}
+	if limit < failed && l.LowerWireLimit(limit) {
+		l.AskShape(l.Params().Win, limit)
+		cfg.logf("faketcp: message too long, route MTU %d, reduced wire limit to %d", mtu, limit)
+	}
 }
 
 // fakeTCPPaths owns the candidate dials for one installed session. A

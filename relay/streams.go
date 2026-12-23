@@ -181,6 +181,9 @@ func (s *Server) sendStream(ss *serverSession, token uint32, p []byte, filler bo
 		return err
 	}
 	_, err = s.conn.WriteToUDP(w, peer)
+	if err != nil && s.cfg.Transport == "faketcp" && errors.Is(err, syscall.EMSGSIZE) {
+		ss.mtu.shrink(&s.cfg, ss.link, peer, len(w))
+	}
 	return err
 }
 
@@ -685,9 +688,18 @@ func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet
-		return err
+	} else {
+		_, err = tun.Write(w)
 	}
-	_, err = tun.Write(w)
+	if err != nil && c.cfg.Transport == "faketcp" && errors.Is(err, syscall.EMSGSIZE) {
+		c.mu.Lock()
+		var peer *net.UDPAddr
+		if c.link == l && !c.stopping {
+			peer = c.servers[c.serverIdx]
+		}
+		c.mu.Unlock()
+		c.mtu.shrink(&c.cfg, l, peer, len(w)+c.cfg.wireOverhead(false))
+	}
 	return err
 }
 
