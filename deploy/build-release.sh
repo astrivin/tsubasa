@@ -14,7 +14,7 @@
 # managers there unpack), each holding the four commands
 # (static, CGO-free), the licence and its notice, the licences of what the
 # commands are built from (THIRD-PARTY-LICENSES.txt), the README in English and
-# Japanese with docs/how-it-works.md, CHANGELOG and the example configs, and
+# Japanese with the pages of docs/, CHANGELOG and the example configs, and
 # dist/SHA256SUMS-VERSION over the archives.
 # Nothing of the build host or the time goes in: built twice from one checkout
 # the archives are identical, and the binaries depend on the source and the Go
@@ -99,13 +99,9 @@ for target in "${targets[@]}"; do
 		cp -r "$PANEL_DIR"/. "$out/"
 	fi
 	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md PROTOCOL.md "$out/"
-	# The README links to it; yamabiko's tree has none.
-	for doc in docs/how-it-works.md docs/faketcp-guide.zh-CN.md docs/faketcp-validation.md; do
-		if [ -f "$doc" ]; then
-			mkdir -p "$out/docs"
-			cp "$doc" "$out/docs/"
-		fi
-	done
+	# The README links to these.
+	mkdir -p "$out/docs"
+	cp docs/*.md "$out/docs/"
 	cp -r deploy "$out/deploy"
 	# Fixed order, owner, times and modes, and no timestamp in the gzip header:
 	# the archive depends on its contents alone. A zip the same way, written by

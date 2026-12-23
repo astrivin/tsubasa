@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
@@ -145,6 +147,39 @@ func TestPeerCannotTakeAnothersInnerAddress(t *testing.T) {
 	}
 }
 
+// A client served streams only has no inner address: whatever it sends as
+// inner packets is dropped, from any address, while a client beside it is
+// answered. A server that takes no streams refuses such a client: it could do
+// nothing for it.
+func TestAClientServedStreamsOnlySendsNoInnerPackets(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg, aliceKey, _ := peerHubConfig(false)
+	carolKey := crypto.DerivePSK("the key of carol, long enough")
+	cfg.Peers = append(cfg.Peers, Peer{Name: "carol", PSK: carolKey, StreamsOnly: true})
+	cfg.Streams = true
+	h := newPeerHub(t, ctx, cfg)
+	alice, carol := h.client(aliceKey), h.client(carolKey)
+	for _, from := range []string{"10.9.0.9", "10.9.0.2"} { // nobody's, and alice's
+		sendInner(t, carol, from, "carol")
+		if got := recvInner(carol, 400*time.Millisecond); got != "" {
+			t.Fatalf("carol, served streams only, had an inner packet from %s echoed: %q", from, got)
+		}
+	}
+	sendInner(t, alice, "10.9.0.2", "alice")
+	if got := recvInner(alice, 2*time.Second); got != "alice" {
+		t.Fatalf("alice, beside her, received %q", got)
+	}
+	if !strings.Contains(h.logs.String(), `inner packet(s) of a client served streams only, the latest from peer "carol"`) {
+		t.Fatalf("the server did not say what it dropped:\n%s", h.logs.String())
+	}
+
+	cfg.Streams = false
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "takes no streams") {
+		t.Fatalf("a client served streams only, by a server that takes none: %v", err)
+	}
+}
+
 // The shared key still works beside peers, for any address no peer holds.
 func TestSharedKeyCannotUseAPeersAddress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -263,6 +298,40 @@ func TestPeerBindingHoldsOnTheStreamTransport(t *testing.T) {
 	}
 }
 
+// A client that comes back from another port of the same address -- each
+// session it makes has a socket of its own -- has its key tried first, as one
+// from the same port does: while the time for trying every key is spent, it is
+// served all the same.
+func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
+	for _, obfsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("obfs=%v", obfsOn), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg, _, bob := peerHubConfig(obfsOn)
+			srvConn := udpListen(t)
+			defer srvConn.Close()
+			s := NewServer(srvConn, startEcho(ctx, t), cfg)
+			go s.Run(ctx)
+			ccfg := cfg
+			ccfg.PSK, ccfg.Peers = bob, nil
+			local := udpListen(t)
+			defer local.Close()
+			cli := NewClient(local, srvConn.LocalAddr().(*net.UDPAddr), ccfg, 0)
+			if err := cli.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.keys.gate.mu.Lock()
+			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
+			s.keys.gate.mu.Unlock()
+			d := cli.dialServer(t.Context(), 0)
+			if d.err != nil {
+				t.Fatalf("every key's trial held back: the client's next session, from another port, was not made: %v", d.err)
+			}
+			d.tun.Close()
+		})
+	}
+}
+
 func TestPeersAreValidated(t *testing.T) {
 	a, b := crypto.DerivePSK("key a, long enough"), crypto.DerivePSK("key b, long enough")
 	base := Config{MaxWire: 1452, Policy: sizing.Auto}
@@ -304,5 +373,42 @@ func TestPeersAreValidated(t *testing.T) {
 	defer local.Close()
 	if err := NewClient(local, local.LocalAddr().(*net.UDPAddr), ok, 0).Start(context.Background()); err == nil {
 		t.Error("a client started with no key of its own")
+	}
+}
+
+// A user reload must retire a multi-path TLS session and prevent a late
+// packet from opening streams under the removed key.
+func TestReloadRetiresFakeTCPPaths(t *testing.T) {
+	overUDP(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg, _, bob := peerHubConfig(false)
+	cfg.Users, cfg.Streams = NewUsers(), true
+	cfg.Transport, cfg.Look, cfg.LookName = "faketcp", "tls", "example.org"
+	wire, app := udpListen(t), udpListen(t)
+	defer wire.Close()
+	defer app.Close()
+	srv := NewServer(wire, startEcho(ctx, t), cfg)
+	go srv.Run(ctx)
+	client := cfg
+	client.Users, client.PSK, client.Peers, client.Paths = nil, bob, nil, 3
+	c := NewClient(app, wire.LocalAddr().(*net.UDPAddr), client, 0)
+	startWithin(t, ctx, c)
+	stoppedBeforeCleanup(t, cancel, c)
+	srv.mu.Lock()
+	ss := srv.sessions[c.currentLink().ID()]
+	srv.mu.Unlock()
+	if ss == nil {
+		t.Fatal("no session")
+	}
+	res, err := cfg.Users.Reload(cfg.Peers[:1])
+	if err != nil || res.SessionsClosed != 1 || sessionCount(srv) != 0 || !ss.key.removed.Load() {
+		t.Fatalf("reload %+v, err %v", res, err)
+	}
+	srv.onStream(ctx, ss, link.Event{Token: 1})
+	srv.streamMu.Lock()
+	defer srv.streamMu.Unlock()
+	if len(srv.streamConns) != 0 {
+		t.Fatal("late stream survived removal")
 	}
 }

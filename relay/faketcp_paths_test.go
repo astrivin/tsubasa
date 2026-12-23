@@ -117,3 +117,113 @@ func TestFakeTCPMeasuresPathsAndUsesTheBest(t *testing.T) {
 		t.Fatalf("path selection did not improve useful delivery: single %.1f%%, selected %.1f%%", 100*one, 100*best)
 	}
 }
+
+// flowTap stands between a client with several sockets and a server, as a NAT
+// would: each client socket gets a socket of its own towards the server, so the
+// server sees as many source addresses as the client has paths. Each flow loses
+// a fraction of its datagrams, both ways; flows are numbered in the order they
+// first appear.
+type flowTap struct {
+	conn   *net.UDPConn
+	server *net.UDPAddr
+	loss   func(flow int) float64
+
+	mu    sync.Mutex
+	rng   *rand.Rand
+	flows map[string]*tapFlow
+	order []*tapFlow
+}
+
+type tapFlow struct {
+	n        int
+	client   *net.UDPAddr
+	up       *net.UDPConn
+	sentUp   int // datagrams the client sent on the flow
+	sentDown int // and the server
+	path     int // the path number in the client's packets on this flow; -1 until one is seen
+	astray   int // packets from the server on this flow that name another path
+}
+
+func (tp *flowTap) lost(f *tapFlow) bool {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	return tp.rng.Float64() < tp.loss(f.n)
+}
+
+func (tp *flowTap) run(ctx context.Context, t *testing.T) {
+	defer tp.conn.Close()
+	buf := make([]byte, maxDatagram)
+	for ctx.Err() == nil {
+		_ = tp.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, from, err := tp.conn.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		tp.mu.Lock()
+		f := tp.flows[from.String()]
+		if f == nil {
+			up, derr := net.DialUDP("udp", nil, tp.server)
+			if derr != nil {
+				tp.mu.Unlock()
+				t.Errorf("tap: %v", derr)
+				return
+			}
+			f = &tapFlow{n: len(tp.order), client: from, up: up, path: -1}
+			tp.flows[from.String()] = f
+			tp.order = append(tp.order, f)
+			go tp.back(ctx, f)
+		}
+		f.sentUp++
+		if f.path < 0 && n >= 12 && buf[0]|buf[1]|buf[2]|buf[3] != 0 { // a data packet, not the handshake
+			f.path = int(buf[4] & 0x7f)
+		}
+		tp.mu.Unlock()
+		if !tp.lost(f) {
+			_, _ = f.up.Write(buf[:n])
+		}
+	}
+}
+
+func (tp *flowTap) back(ctx context.Context, f *tapFlow) {
+	defer f.up.Close()
+	buf := make([]byte, maxDatagram)
+	for ctx.Err() == nil {
+		_ = f.up.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, err := f.up.Read(buf)
+		if err != nil {
+			continue
+		}
+		tp.mu.Lock()
+		f.sentDown++
+		// Everything from the server after its handshake answer is a data packet,
+		// and names the path it is for: that must be this flow's.
+		if !(f.n == 0 && f.sentDown == 1) && n >= 12 && f.path >= 0 && int(buf[4]&0x7f) != f.path {
+			f.astray++
+		}
+		tp.mu.Unlock()
+		if !tp.lost(f) {
+			_, _ = tp.conn.WriteToUDP(buf[:n], f.client)
+		}
+	}
+}
+
+// counts is the datagrams each flow has carried so far, each way.
+func (tp *flowTap) counts() (up, down []int) {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	for _, f := range tp.order {
+		up, down = append(up, f.sentUp), append(down, f.sentDown)
+	}
+	return up, down
+}
+
+func diff(a, b []int) []int {
+	out := make([]int, len(a))
+	for i := range a {
+		out[i] = a[i]
+		if i < len(b) {
+			out[i] -= b[i]
+		}
+	}
+	return out
+}

@@ -1,7 +1,11 @@
 # FakeTCP、Android CLI 与 TCP 转发
 
+> 310.30 使用线协议 v2。升级时请同时更新服务端和客户端。两个端点会分别协商
+> 精确恢复反馈与固定下载速率。原生 310.30 可以使用标准反馈和本地固定上传。
+> 设置固定下载速率需要支持该扩展的服务端并启用 Streams。
+
 本文对应 `astrivin/tsubasa` 和 `astrivin/yamabiko` 的
-`feat/faketcp-android-forward` 分支。服务端使用 `tsubasa-tun`，客户端使用
+`main` 分支。服务端使用 `tsubasa-tun`，客户端使用
 `yamabiko`。配置仍沿用项目的 TOML 风格；服务端配置键与命令行参数同名。
 
 ## 1. 实现选择
@@ -23,12 +27,12 @@
 
 两个仓库的 `.github/workflows/build.yml` 名称均为 **Build**。它现在只通过
 `workflow_dispatch` 手动运行，不发布 Release、不部署，也不再因推送工作流文件
-自动构建。默认分支为 `feat/faketcp-android-forward`。
+自动构建。默认分支为 `main`。
 
 ### 网页操作
 
 进入对应 fork 的 **Actions → Build → Run workflow**，工作流分支选择
-`feat/faketcp-android-forward`，填写以下输入后执行：
+`main`，填写以下输入后执行：
 
 | 输入 | 可选值与含义 |
 | --- | --- |
@@ -53,29 +57,29 @@ GitHub 输入框不提供原生多选列表，因此 `targets` 使用上述文�
 ```sh
 # 服务端：一次构建 Linux x86-64 与 ARM64，源码使用默认分支最新提交。
 gh workflow run build.yml -R astrivin/tsubasa \
-  --ref feat/faketcp-android-forward -f targets=linux-amd64,linux-arm64
+  --ref main -f targets=linux-amd64,linux-arm64
 
 # 指定准确的历史源码提交；将 COMMIT_SHA 替换为完整提交号。
 gh workflow run build.yml -R astrivin/tsubasa \
-  --ref feat/faketcp-android-forward -f commit=COMMIT_SHA \
+  --ref main -f commit=COMMIT_SHA \
   -f targets=linux-amd64,linux-arm64
 
 # 客户端：Android arm64 和 Linux x86-64，纯命令行。
 gh workflow run build.yml -R astrivin/yamabiko \
-  --ref feat/faketcp-android-forward \
+  --ref main \
   -f targets=android-arm64,linux-amd64 -f gui=false
 
 # 同时构建 Windows GUI 与 Android CLI。
 gh workflow run build.yml -R astrivin/yamabiko \
-  --ref feat/faketcp-android-forward \
+  --ref main \
   -f targets=windows-amd64,android-arm64 -f gui=true
 
 # 查询运行编号，然后等待、下载对应产物。
-gh run list -R astrivin/tsubasa --workflow build.yml --branch feat/faketcp-android-forward
+gh run list -R astrivin/tsubasa --workflow build.yml --branch main
 gh run watch RUN_ID -R astrivin/tsubasa
 gh run download RUN_ID -R astrivin/tsubasa -n tsubasa-linux-amd64 --dir server-build
 
-gh run list -R astrivin/yamabiko --workflow build.yml --branch feat/faketcp-android-forward
+gh run list -R astrivin/yamabiko --workflow build.yml --branch main
 gh run watch RUN_ID -R astrivin/yamabiko
 gh run download RUN_ID -R astrivin/yamabiko -n yamabiko-android-arm64 --dir android-build
 ```
@@ -112,12 +116,12 @@ cp tsubasa-tun-linux-amd64 tsubasa-tun
 `replace` 固定使用 `astrivin/tsubasa` 的提交，保留原模块路径以避免批量改导入。
 
 ```sh
-git clone -b feat/faketcp-android-forward https://github.com/astrivin/tsubasa.git
+git clone -b main https://github.com/astrivin/tsubasa.git
 cd tsubasa
 go build -trimpath -o tsubasa-tun ./cmd/tsubasa-tun
 cd ..
 
-git clone -b feat/faketcp-android-forward https://github.com/astrivin/yamabiko.git
+git clone -b main https://github.com/astrivin/yamabiko.git
 cd yamabiko
 go build -trimpath -o yamabiko ./cmd/yamabiko
 
@@ -457,7 +461,7 @@ Windows 路径保持原校验行为。
 
 更新 Android 客户端时，必须使用本次依赖更新后的 yamabiko 提交；仅合并上游的
 `require` 版本不会改变固定 fork 的 `replace`。建议服务端也使用同步后的版本，
-以获得握手 ACK 校验和 Reset 后同端点立即重连的修复。协议及现有配置无需迁移。
+以获得握手 ACK 校验和 Reset 后同端点立即重连的修复。升级到 310 系列时，客户端和服务端需同时更新到协议 v2。
 
 可分别验证蜂窝冷启动、Wi-Fi → 蜂窝、蜂窝 → Wi-Fi，并在相同配置下检查 SOCKS
 与 TCP 转发。设备实测结果应与源码回归测试、交叉编译结果分开记录。

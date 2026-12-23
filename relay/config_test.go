@@ -79,7 +79,6 @@ func TestConfigValidateRejectsInvalidOperationalSettings(t *testing.T) {
 		"negative idle":    func(c *Config) { c.Idle = -1 },
 		"too many workers": func(c *Config) { c.Workers = 1025 },
 		"bad obfs":         func(c *Config) { c.ObfsPrefix = "bogus" },
-		"compete no cc":    func(c *Config) { c.CCCompete = true },
 		"large fec gen":    func(c *Config) { c.FEC.MaxGen = fec.MaxGenK + 1 },
 		"large fec min":    func(c *Config) { c.FEC = FECConfig{MaxGen: 4, MinRedundancy: 5} },
 		"negative fec wait": func(c *Config) {

@@ -278,3 +278,26 @@ func TestRecordShaper(t *testing.T) {
 }
 
 var _ = crypto.PSKSize
+
+func tlsTemplate(t *testing.T) *Template {
+	t.Helper()
+	tm, err := ChromeTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tm
+}
+
+func testPSK(n byte) []byte { return bytes.Repeat([]byte{n}, crypto.PSKSize) }
+
+func wholeRecords(b []byte) (types []byte, sizes []int) {
+	for len(b) >= recHeaderLen {
+		n := int(b[3])<<8 | int(b[4])
+		if recHeaderLen+n > len(b) {
+			break
+		}
+		types, sizes = append(types, b[0]), append(sizes, n)
+		b = b[recHeaderLen+n:]
+	}
+	return types, sizes
+}

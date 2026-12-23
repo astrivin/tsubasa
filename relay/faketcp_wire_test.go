@@ -514,3 +514,57 @@ func TestFakeTCPRouteChange(t *testing.T) {
 		check(tc.want)
 	}
 }
+
+func stoppedBeforeCleanup(t *testing.T, cancel context.CancelFunc, cli *Client) {
+	t.Cleanup(func() {
+		cancel()
+		cli.Wait()
+	})
+}
+
+func sessionCount(s *Server) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions)
+}
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestAutoSwitchBackReleasesFakeTCP(t *testing.T) {
+	overUDP(t)
+	var released atomic.Int32
+	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) {
+		return countedFirewallRule{closed: &released}, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wire, app := udpListen(t), udpListen(t)
+	defer wire.Close()
+	defer app.Close()
+	cfg := probeCfg()
+	cfg.Streams = true
+	go NewServer(wire, startEcho(ctx, t), cfg).Run(ctx)
+	cfg.Transport, cfg.UploadRate, cfg.DownloadRate = "auto", 20e6, 40e6
+	c := NewClient(app, wire.LocalAddr().(*net.UDPAddr), cfg, 0)
+	startWithin(t, ctx, c)
+	stoppedBeforeCleanup(t, cancel, c)
+	for _, fake := range []bool{true, false} {
+		prev := c.currentLink()
+		if !c.switchWire(fake) || c.currentWireFakeTCP() != fake || c.currentLink() == prev {
+			t.Fatalf("failed to switch to fake TCP = %v", fake)
+		}
+	}
+	cancel()
+	<-c.WireClosed()
+	if released.Load() != 1 {
+		t.Fatalf("released %d rules", released.Load())
+	}
+}

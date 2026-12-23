@@ -22,6 +22,17 @@ Looking for a VPN client for your computer rather than these building blocks?
 **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** is built on tsubasa and adds a network
 adapter, split routing and a desktop panel.
 
+> [!IMPORTANT]
+> **For speed, TCP has to go as streams, and that takes two things at once:
+> [yamabiko](https://github.com/AFK-in-RL/yamabiko) at your end, and `tsubasa-tun` started
+> with `-streams` at the server.** With one of the two missing everything
+> still works, but TCP goes packet by packet: the log then says
+> `PACKET MODE, NOT STREAMS`, in red (not in releases up to 310.29). Of
+> 100 Mbit/s, with 5 % of the packets lost, a download gets 16 to 62 that way,
+> by the kind of TCP the far side sends with, and 87 as streams.
+> [When it is slow](docs/setups.md#when-it-is-slow) says how to tell which you
+> have.
+
 Source-available under the [PolyForm Noncommercial License](LICENSE): free for
 any noncommercial use. It is a release candidate, and its handshake has had no
 review from outside (see *Limits*).
@@ -163,7 +174,7 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
   site.
-- **Can pace itself on delay** (`-cc`): experimental, and off by default.
+- **Can pace what it carries at the path's measured rate** (`-cc`): experimental, and off by default.
 
 ## Quick start
 
@@ -175,8 +186,41 @@ Take the archive for your system from the
 go build ./cmd/...
 ```
 
-**Carry one application's UDP.** On the far machine, in front of the service
-(here a WireGuard server on port 51820):
+**For a computer: yamabiko, with this at the far end** (Linux, as root):
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+```
+
+[yamabiko's own page](https://github.com/AFK-in-RL/yamabiko) has the other
+end. It decides what goes through the tunnel and what stays, and its TCP goes
+as streams, which is where most of the speed on a bad path comes from. Do not
+leave out `-streams`: without it yamabiko runs all the same, slower. With it,
+yamabiko's log says `the exit takes streams` when it starts: look for that.
+
+[`deploy/exit.toml.example`](deploy/exit.toml.example) is the same as a
+config file (`tsubasa-tun -config FILE`), each line explained, with the
+client's `yamabiko.toml` that goes with it; `deploy/systemd/` has a unit to
+keep it running.
+
+**A VPN for a whole machine, without yamabiko.** TCP goes as packets here,
+whatever the server is started with:
+
+```sh
+TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams
+TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
+    -server server.example:15300 -routes 0.0.0.0/0 -fec
+```
+
+The routes, NAT and forwarding it sets up are removed when it exits. The
+password is read from `TSUBASA_PASSWORD` so that it does not show in `ps`.
+`-streams` costs such a client nothing, and a yamabiko that comes to the same
+server later needs it. (yamabiko also runs on a machine without a desktop.)
+
+**One application's UDP, and nothing else.** No streams here either: this is
+for a WireGuard peer or a game, not a way to make downloads faster. On the far
+machine, in front of the service (here a WireGuard server on port 51820):
 
 ```sh
 TSUBASA_PASSWORD='a long random secret' \
@@ -194,47 +238,28 @@ Then point the application at `127.0.0.1:15301`; for WireGuard, that is the
 peer's `Endpoint`. The client finds the path's dropped sizes and its packet
 size limit by itself; add `-v` to watch.
 
-**Or carry everything, as a VPN.** The server becomes the internet gateway
-(Linux, as root):
-
-```sh
-TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec
-TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
-    -server server.example:15300 -routes 0.0.0.0/0 -fec
-```
-
-The routes, NAT and forwarding it sets up are removed when it exits. The
-password is read from `TSUBASA_PASSWORD` so that it does not show in `ps`.
-
-**Or be the far end of [yamabiko](https://github.com/AFK-in-RL/yamabiko),** the client for a
-computer: it decides what goes through the tunnel and what stays, and at the
-far end it needs this and nothing else (Linux, as root):
-
-```sh
-TSUBASA_PASSWORD='a long random secret' \
-  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
-```
-
-[`deploy/exit.toml.example`](deploy/exit.toml.example) is the same as a
-config file (`tsubasa-tun -config FILE`), each line explained, with the
-client's `yamabiko.toml` that goes with it; `deploy/systemd/` has a unit to
-keep it running.
+This pair makes up what the path loses of one UDP port's packets, and needs no
+adapter and no privilege. What runs over it -- WireGuard, another tunnel or
+proxy -- goes on doing its own retransmitting on top, as TCP inside a VPN
+does. Another tunnel stacked on the pair was not measured.
 
 ## The programs
 
-| program | where it runs | what it does |
-|---|---|---|
-| `tsubasa-client` | your machine | takes an application's UDP and carries it to the server |
-| `tsubasa-server` | the far machine | ends sessions and forwards their UDP to a service |
-| `tsubasa-tun` | both ends | a VPN: carries all IP traffic through a TUN adapter |
-| `tsubasa-middle` | hosts in between | relays a session on to the next hop |
-| [`yamabiko`](https://github.com/AFK-in-RL/yamabiko) | your computer | the client most people run: VPN or SOCKS proxy, split routing, a panel |
+| program | where it runs | what it does | TCP as streams |
+|---|---|---|---|
+| [`yamabiko`](https://github.com/AFK-in-RL/yamabiko) | your computer | the client most people run: VPN or SOCKS proxy, split routing, a panel | **yes**, to a `tsubasa-tun` with `-streams` |
+| `tsubasa-tun` | both ends | a VPN: carries all IP traffic through a TUN adapter | as the server, with `-streams`; as a client, no |
+| `tsubasa-client` | your machine | takes an application's UDP and carries it to the server | no |
+| `tsubasa-server` | the far machine | ends sessions and forwards their UDP to a service | no |
+| `tsubasa-middle` | hosts in between | relays a session on to the next hop | passes them on, for a client that names it with `via=` |
 
 `deploy/` holds systemd units, example configurations and the script that
 builds release archives.
 
 ## Documentation
 
+- **[Setups](docs/setups.md)**: which program goes where, what the host at the
+  far end has to have, and what to look at when it is slow or does not come up.
 - **[How it works](docs/how-it-works.md)**: each mechanism, its options, and
   what it measured.
 - **[PROTOCOL.md](PROTOCOL.md)**: the wire format, for anyone writing another
@@ -265,14 +290,16 @@ builds release archives.
   beside it has run on Linux, FreeBSD and Windows; on macOS its address and
   routes have passed their test on a Mac. yamabiko refuses IPv6 while its
   tunnel is up, or carries it where its config says so (run on Linux and
-  FreeBSD). Sending
-  under TCP headers needs Linux and root. Pacing (`-cc`) is experimental.
+  FreeBSD). Sending under TCP headers needs root on Linux, or on Windows, as
+  a client alone, an administrator and WinDivert's driver. Pacing (`-cc`) is
+  experimental.
 - **The adapter on macOS is new.** Its device and its routes are tested on a
   Mac as root, and yamabiko's adapter mode has run there end to end;
   `tsubasa-tun` itself has not been run on a Mac. A Mac is a client: there
   is no `-gateway` there.
 - **Streams are used by yamabiko**, not by `tsubasa-tun` as a client, and
-  carry TCP only: UDP stays in packets, where error correction protects it.
+  carry TCP: UDP stays in packets, where error correction protects it, unless
+  yamabiko is told otherwise.
 
 The full list is at the end of [How it works](docs/how-it-works.md#limitations).
 

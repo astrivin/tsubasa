@@ -601,11 +601,11 @@ func TestQUICLookPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 	srvConn := udpListen(t)
 	defer srvConn.Close()
 	srv := NewServer(srvConn, startEcho(ctx, t), scfg)
-	srv.keys.look.Responder().Speak(2, 2) // a server that has stopped speaking version 1
+	srv.keys.look.Responder().Speak(1, 1) // a legacy server that only speaks version 1
 	go srv.Run(ctx)
 	began := time.Now()
 	_, _, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), lookCfg(), nil)
-	if err == nil || !strings.Contains(err.Error(), "the peer speaks 2 to 2") {
+	if err == nil || !strings.Contains(err.Error(), "the peer speaks 1 to 1") {
 		t.Fatalf("dial: %v; want an error naming the versions the server speaks", err)
 	}
 	// Told by the server's first answer: before the client would have sent its
@@ -613,7 +613,7 @@ func TestQUICLookPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 	if took := time.Since(began); took > 250*time.Millisecond {
 		t.Fatalf("the client learned it after %v: not from the server's first answer", took)
 	}
-	if got := srvLog.String(); !strings.Contains(got, "the peer speaks 1 to 1") {
+	if got := srvLog.String(); !strings.Contains(got, "the peer speaks 2 to 2") {
 		t.Errorf("server log does not name the reason:\n%s", got)
 	}
 }
