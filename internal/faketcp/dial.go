@@ -142,8 +142,8 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
-		if rst := c.ep.Reset(); rst != nil {
-			_ = c.s.send(rst, c.serverIP)
+		if fin := c.ep.finish(); fin != nil {
+			_ = c.s.send(fin, c.serverIP)
 		}
 	})
 	return c.s.close()

@@ -14,7 +14,7 @@ const (
 	stateSynSent              // client: SYN sent, awaiting SYN-ACK
 	stateSynRcvd              // server: SYN-ACK sent, awaiting ACK
 	stateEstab                // handshake complete; data may flow
-	stateClosed               // peer reset
+	stateClosed               // flow ended
 )
 
 // Endpoint is one fake-TCP connection's state (one per peer). It is a pure state
@@ -117,11 +117,23 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 	if err != nil {
 		return nil, nil
 	}
+	return e.onSegment(s)
+}
+
+func (e *Endpoint) onSegment(s segment) (send [][]byte, deliver [][]byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if s.flags&flagRST != 0 {
 		return e.onReset(s), nil
+	}
+	if s.flags&flagFIN != 0 {
+		// A delayed close from an earlier use of the port must not end
+		// this flow. If the final data was lost, normal expiry still applies.
+		if e.isServer && e.st == stateEstab && s.flags == flagFIN|flagACK && s.seq == e.rcvSeq && len(s.payload) == 0 {
+			e.st = stateClosed
+		}
+		return nil, nil
 	}
 
 	switch {
@@ -198,8 +210,19 @@ func (e *Endpoint) onReset(s segment) [][]byte {
 	return nil
 }
 
-// Reset returns a RST for this connection (sent on teardown so the peer/middlebox
-// sees the flow close cleanly).
+// finish ends a dialled flow. The local firewall suppresses all outbound
+// resets to this server, including one sent by the dialler itself.
+func (e *Endpoint) finish() []byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.st != stateEstab {
+		return nil
+	}
+	e.st = stateClosed
+	return e.seg(flagFIN|flagACK, nil)
+}
+
+// Reset returns a RST for this connection.
 func (e *Endpoint) Reset() []byte {
 	e.mu.Lock()
 	defer e.mu.Unlock()

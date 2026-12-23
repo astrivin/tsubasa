@@ -398,7 +398,10 @@ func (a *SegAcceptor) Offer(from netip.AddrPort, seg []byte) SegOffered {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	f := a.flights[from]
-	if f != nil && now.Sub(f.born) > acceptorRemember {
+	// A newly opened flow may already be using this address. Replay an
+	// answer only for its original hello, never for a different one.
+	if f != nil && (now.Sub(f.born) > acceptorRemember ||
+		(f.answer != nil && isHelloHead(seg) && !bytes.HasPrefix(f.hello, seg))) {
 		delete(a.flights, from)
 		f = nil
 	}

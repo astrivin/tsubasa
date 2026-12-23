@@ -308,6 +308,8 @@ func (s *rawSock) close() error {
 type trackedPeer struct {
 	ep       *Endpoint
 	lastSeen time.Time
+	isn      uint32       // peer's SYN, to distinguish a retransmission from port reuse
+	pending  *trackedPeer // at most one replacement awaiting its final ACK
 }
 
 const (
@@ -381,58 +383,119 @@ func (l *Listener) SendRaw(pkt []byte) error {
 	return l.s.send(pkt, s.dstIP)
 }
 
-func (l *Listener) onPacket(src netip.AddrPort, dstIP netip.Addr, raw []byte) {
-	now := time.Now()
-	ad := l.admission.Load()
-	l.mu.Lock()
+func (p *trackedPeer) local(s segment) bool {
+	return p.ep.localIP == s.dstIP && p.ep.localPort == s.dstPort
+}
+
+// A pending replacement may still be fresh when its predecessor expires.
+// Use the same expiry rule on lookup and on the periodic sweep.
+func (l *Listener) peerLocked(src netip.AddrPort, now time.Time) *trackedPeer {
 	tp := l.peers[src]
 	if tp == nil {
-		if _, ok := l.strangers[src]; ok && ad != nil {
-			l.strangers[src] = now
-			l.mu.Unlock()
-			ad.stranger(raw)
-			return
+		return nil
+	}
+	if tp.pending != nil && now.Sub(tp.pending.lastSeen) > peerTTL {
+		tp.pending = nil
+	}
+	if now.Sub(tp.lastSeen) > peerTTL {
+		l.releaseLocked(src, tp)
+		return tp.pending
+	}
+	return tp
+}
+
+func (l *Listener) releaseLocked(src netip.AddrPort, tp *trackedPeer) {
+	if tp.pending != nil {
+		l.peers[src] = tp.pending
+	} else {
+		delete(l.peers, src)
+	}
+}
+
+// peerFor selects the endpoint before delivery. A lost close can leave the
+// previous use of the port alive. Only a completed handshake can replace it.
+// The boolean reports a flow to hand to the listener's other handler.
+func (l *Listener) peerFor(src netip.AddrPort, seg segment, ad *admission, now time.Time) (*trackedPeer, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tp := l.peerLocked(src, now)
+	if tp == nil && ad != nil {
+		if at, ok := l.strangers[src]; ok {
+			if now.Sub(at) <= peerTTL {
+				l.strangers[src] = now
+				return nil, true
+			}
+			delete(l.strangers, src)
 		}
-		// Only a SYN starts new per-peer state, so a spray of random data segments
-		// to our port cannot grow the table; SYNs themselves are capped and reclaimed.
-		seg, err := parsePacket(raw)
-		if err != nil || seg.flags&flagSYN == 0 {
-			l.mu.Unlock()
-			return
+	}
+	if seg.flags == flagSYN {
+		if tp != nil {
+			if tp.isn == seg.seq && tp.local(seg) {
+				return tp, false // retransmission, no extension of the idle deadline
+			}
+			if tp.pending != nil && tp.pending.isn == seg.seq && tp.pending.local(seg) {
+				return tp.pending, false
+			}
 		}
 		if ad != nil && !ad.admit(seg.seq, src) {
-			if len(l.strangers) < maxPeers {
+			if tp == nil && len(l.strangers) < maxPeers {
 				l.strangers[src] = now
 			}
-			l.mu.Unlock()
-			ad.stranger(raw)
-			return
+			return nil, tp == nil
 		}
 		if now.Sub(l.lastSweep) > peerSweepGap {
 			l.sweepLocked(now)
 			l.lastSweep = now
 		}
-		if len(l.peers) >= maxPeers {
-			l.mu.Unlock()
-			return // table full: drop the new flow rather than evict a live one
+		if tp == nil && len(l.peers) >= maxPeers {
+			return nil, false
 		}
-		l.nextISN += 0x01000000 // distinct ISN per peer
-		tp = &trackedPeer{ep: newEndpoint(dstIP, seg.dstPort, src.Addr(), src.Port(), l.nextISN, true)}
+		l.nextISN += 0x01000000
+		next := &trackedPeer{isn: seg.seq, lastSeen: now, ep: newEndpoint(seg.dstIP, seg.dstPort, src.Addr(), src.Port(), l.nextISN, true)}
+		if tp == nil || !tp.ep.Established() {
+			l.peers[src] = next
+		} else {
+			tp.pending = next
+		}
+		return next, false
+	}
+	if tp == nil {
+		return nil, false
+	}
+	if next := tp.pending; next != nil && next.local(seg) &&
+		seg.flags&(flagSYN|flagACK|flagFIN|flagRST) == flagACK && seg.ack == next.ep.synSeq+1 && seg.seq == next.isn+1 {
+		tp = next
 		l.peers[src] = tp
 	}
+	if !tp.local(seg) {
+		return nil, false
+	}
 	tp.lastSeen = now
+	return tp, false
+}
+
+func (l *Listener) onPacket(src netip.AddrPort, _ netip.Addr, raw []byte) {
+	seg, err := parsePacket(raw)
+	if err != nil {
+		return
+	}
+	ad := l.admission.Load()
+	tp, stranger := l.peerFor(src, seg, ad, time.Now())
+	if stranger {
+		ad.stranger(raw)
+	}
+	if tp == nil {
+		return
+	}
 	ep := tp.ep
-	l.mu.Unlock()
-	send, deliver := ep.OnPacket(raw)
+	send, deliver := ep.onSegment(seg)
 	ep.mu.Lock()
 	closed := ep.st == stateClosed
 	ep.mu.Unlock()
 	if closed {
-		// The kernel or a NAT can reuse this port immediately after a reset.
-		// A new SYN must pass admission and get its own handshake state.
 		l.mu.Lock()
 		if l.peers[src] == tp {
-			delete(l.peers, src)
+			l.releaseLocked(src, tp)
 		}
 		l.mu.Unlock()
 	}
@@ -448,10 +511,8 @@ func (l *Listener) onPacket(src netip.AddrPort, dstIP netip.Addr, raw []byte) {
 // sweepLocked drops peers, and strangers, idle longer than peerTTL. Caller
 // holds l.mu.
 func (l *Listener) sweepLocked(now time.Time) {
-	for k, tp := range l.peers {
-		if now.Sub(tp.lastSeen) > peerTTL {
-			delete(l.peers, k)
-		}
+	for k := range l.peers {
+		l.peerLocked(k, now)
 	}
 	for k, at := range l.strangers {
 		if now.Sub(at) > peerTTL {

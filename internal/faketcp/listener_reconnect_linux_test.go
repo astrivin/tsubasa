@@ -102,3 +102,51 @@ func listenerPeer(t *testing.T, ipv6 bool) (*Listener, *Endpoint, netip.AddrPort
 	}
 	return l, first, from, local
 }
+
+func TestListenerNormalCloseAndReuse(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		l, first, from, local := listenerPeer(t, ipv6)
+		fin := first.finish()
+		l.onPacket(from, local, fin)
+		if l.peers[from] != nil || first.Established() || first.finish() != nil {
+			t.Fatal("normal close did not release the flow exactly once")
+		}
+	}
+}
+
+func TestListenerReusesPortAfterLostClose(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		l, first, from, local := listenerPeer(t, ipv6)
+		old := l.peers[from]
+		newClient := newEndpoint(from.Addr(), from.Port(), local, 443, 2000, false)
+		l.onPacket(from, local, newClient.Open())
+		next := old.pending
+		l.onPacket(from, local, newClient.Open())
+		if next == nil || old.pending != next || l.peers[from] != old {
+			t.Fatal("pending handshake must leave the old flow in place")
+		}
+		l.onPacket(from, local, first.Seal([]byte("still live")))
+		if len(l.s.recvCh) != 1 || l.peers[from] != old {
+			t.Fatal("old flow interrupted")
+		}
+		synack, _ := next.ep.OnPacket(newClient.Open())
+		ack, _ := newClient.OnPacket(synack[0])
+		l.onPacket(from, local, ack[0])
+		l.onPacket(from, local, first.finish())
+		if l.peers[from] != next || !next.ep.Established() {
+			t.Fatal("replacement failed or stale close evicted it")
+		}
+	}
+}
+
+func TestListenerExpiresReusedPortBeforeSweep(t *testing.T) {
+	l, _, from, local := listenerPeer(t, false)
+	old := l.peers[from]
+	l.lastSweep = time.Now()
+	old.lastSeen = l.lastSweep.Add(-peerTTL)
+	next := newEndpoint(from.Addr(), from.Port(), local, 443, 2000, false)
+	l.onPacket(from, local, next.Open())
+	if l.peers[from] == old || l.peers[from] == nil {
+		t.Fatal("expired entry kept the port")
+	}
+}

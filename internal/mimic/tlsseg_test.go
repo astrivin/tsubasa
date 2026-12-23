@@ -301,3 +301,21 @@ func wholeRecords(b []byte) (types []byte, sizes []int) {
 	}
 	return types, sizes
 }
+
+func TestTLSSegmentsFreshHelloOnReusedAddress(t *testing.T) {
+	psk := testPSK(1)
+	acc := NewSegAcceptor(NewServer([][]byte{psk}, DefaultShape), nil)
+	for range 2 {
+		_, hello, err := StartTLSSegments(tlsTemplate(t), psk, "www.example.org")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got SegOffered
+		for _, seg := range hello {
+			got = acc.Offer(segClient, seg)
+		}
+		if got.Verdict != SegAnswered || got.Session == nil {
+			t.Fatalf("no new session on reused address: %v", got.Verdict)
+		}
+	}
+}
