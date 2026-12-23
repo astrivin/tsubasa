@@ -24,7 +24,6 @@ import (
 	"net/netip"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -381,15 +380,17 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 // spliceStream copies both ways between a stream and a TCP connection,
 // passing a half-close on as one and an error as a reset.
 func spliceStream(str *rstream.Stream, conn net.Conn, f *flow) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+	resetTargetConn := func() {
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0) // the target sees a reset, as the stream was
+		}
+		_ = conn.Close()
+	}
+	done := make(chan struct{}, 2)
 	go func() { // stream -> target
-		defer wg.Done()
+		defer func() { done <- struct{}{} }()
 		if _, err := io.Copy(counted{conn, &f.up}, str); err != nil {
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetLinger(0) // the target sees a reset, as the stream was
-			}
-			_ = conn.Close()
+			resetTargetConn()
 			return
 		}
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
@@ -399,14 +400,25 @@ func spliceStream(str *rstream.Stream, conn net.Conn, f *flow) {
 		}
 	}()
 	go func() { // target -> stream
-		defer wg.Done()
+		defer func() { done <- struct{}{} }()
 		if _, err := io.Copy(counted{str, &f.down}, conn); err != nil {
 			str.Reset(resetTarget)
 			return
 		}
 		_ = str.CloseWrite()
 	}()
-	wg.Wait()
+	// After a request FIN the only copy left can be blocked reading
+	// the target. Failing the stream alone cannot wake that read.
+	abort := str.Aborted()
+	for left := 2; left > 0; {
+		select {
+		case <-done:
+			left--
+		case <-abort:
+			abort = nil
+			resetTargetConn()
+		}
+	}
 	_ = str.Close()
 	_ = conn.Close()
 }

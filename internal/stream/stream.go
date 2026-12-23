@@ -69,6 +69,7 @@ type Stream struct {
 	wantReset                        bool
 	resetCode                        byte
 	err                              error
+	aborted                          chan struct{}
 	readDeadline                     time.Time
 	deadlineTimer                    *time.Timer
 
@@ -190,21 +191,39 @@ func (s *Stream) Reset(code byte) {
 	if !s.resetSent && !s.resetRecv {
 		s.wantReset, s.resetCode = true, code
 	}
-	if s.err == nil {
-		s.err = ErrReset
-	}
-	s.cond.Broadcast()
+	s.failLocked(ErrReset)
 	s.mu.Unlock()
 	s.c.signal()
 }
 
 func (s *Stream) fail(err error) {
 	s.mu.Lock()
+	s.failLocked(err)
+	s.mu.Unlock()
+}
+
+func (s *Stream) failLocked(err error) {
 	if s.err == nil {
 		s.err = err
+		if s.aborted != nil {
+			close(s.aborted)
+		}
 	}
 	s.cond.Broadcast()
-	s.mu.Unlock()
+}
+
+// Aborted closes on reset or connection failure, including after a
+// half-close. A normal EOF still allows a response in the other direction.
+func (s *Stream) Aborted() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aborted == nil {
+		s.aborted = make(chan struct{})
+		if s.err != nil {
+			close(s.aborted)
+		}
+	}
+	return s.aborted
 }
 
 // SetReadDeadline makes Read give up at t (zero: never).
