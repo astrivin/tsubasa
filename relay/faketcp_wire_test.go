@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/frame"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
@@ -566,5 +568,52 @@ func TestAutoSwitchBackReleasesFakeTCP(t *testing.T) {
 	<-c.WireClosed()
 	if released.Load() != 1 {
 		t.Fatalf("released %d rules", released.Load())
+	}
+}
+
+func TestFakeTCPServerWireCeiling(t *testing.T) {
+	overUDP(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	socket, app := udpListen(t), udpListen(t)
+	defer socket.Close()
+	defer app.Close()
+	cfg := probeCfg()
+	cfg.Transport = "faketcp"
+	serverCfg := cfg
+	serverCfg.MaxWire = 1232
+	srv := NewServer(socket, startEcho(ctx, t), serverCfg)
+	go srv.Run(ctx)
+	cli := NewClient(app, socket.LocalAddr().(*net.UDPAddr), cfg, 0)
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	l := cli.currentLink()
+	for _, size := range []int{1100, 1440} {
+		cli.applyCalibration(sizing.Window{}, size)
+		waitFor(t, func() bool {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			ss := srv.sessions[l.ID()]
+			return ss != nil && ss.link.MaxWire() == min(size, 1220)
+		})
+	}
+	// Keep the writes in memory. A size error on the first write must
+	// not discard any of the remaining requests, in any shuffle order.
+	specs := []frame.ProbeSpec{{Size: 128, Count: 2}, {Size: 1440, Count: 2}}
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{fmt.Errorf("write: %w", syscall.EMSGSIZE), 4}, {net.ErrClosed, 1}} {
+		calls := 0
+		sendProbes(l, 1, specs, func(w []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return 0, tc.err
+			}
+			return len(w), nil
+		})
+		if calls != tc.want {
+			t.Fatalf("after %v got %d writes, want %d", tc.err, calls, tc.want)
+		}
 	}
 }

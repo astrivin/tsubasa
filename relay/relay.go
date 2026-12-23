@@ -1230,15 +1230,7 @@ func (s *Server) respondProbeReq(ss *serverSession, gen uint32, specs []frame.Pr
 	if peer == nil {
 		return
 	}
-	for _, size := range probeSizes(specs) {
-		wire, err := ss.link.EncodeProbe(gen, size)
-		if err != nil {
-			continue
-		}
-		if _, err := s.writeTo(ss, wire, peer); err != nil {
-			return
-		}
-	}
+	sendProbes(ss.link, gen, specs, func(w []byte) (int, error) { return s.writeTo(ss, w, peer) })
 }
 
 func (s *Server) accept(ctx context.Context, pkt []byte, addr *net.UDPAddr, only int) {
@@ -1294,6 +1286,7 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey
 	}
 	l.JudgeOn(cfg.judgeOn)
 	if cfg.Transport == "faketcp" {
+		l.CapWireSize() // a client's calibration may lower the server's ceiling
 		l.Carry(1)
 	}
 	if cfg.FEC.Enabled {
@@ -3879,12 +3872,18 @@ func (c *Client) respondProbeReq(tun wireConn, l *link.Link, gen uint32, specs [
 	if tun == nil {
 		return
 	}
+	sendProbes(l, gen, specs, tun.Write)
+}
+
+// One size can exceed the route MTU. Finish the other probes, including
+// the small reference packets that distinguish this from a lost request.
+func sendProbes(l *link.Link, gen uint32, specs []frame.ProbeSpec, write func([]byte) (int, error)) {
 	for _, size := range probeSizes(specs) {
 		wire, err := l.EncodeProbe(gen, size)
 		if err != nil {
 			continue
 		}
-		if _, err := tun.Write(wire); err != nil {
+		if _, err := write(wire); err != nil && !errors.Is(err, syscall.EMSGSIZE) {
 			return
 		}
 	}
