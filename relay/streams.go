@@ -139,6 +139,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },
 			Overhead:     ss.link.StreamOverhead(),
 			Path:         func() *cc.Estimator { return st.path.of(st.cur.Load().link) },
+			ReleasePath:  st.path.release,
 			Reporting:    func(again bool) { st.cur.Load().link.ReportNow(again) },
 			Reserve:      s.streamReserve(st),
 			IdleTimeout:  streamIdle,
@@ -454,9 +455,10 @@ type clientStreams struct {
 // to wake the connection when one has come. The connection's goroutine
 // alone uses it.
 type streamPath struct {
-	link *link.Link
-	none *cc.Estimator // for when there is no link: an account that hears nothing
-	conn atomic.Pointer[rstream.Conn]
+	link        *link.Link
+	unsubscribe func()
+	none        *cc.Estimator // for when there is no link: an account that hears nothing
+	conn        atomic.Pointer[rstream.Conn]
 }
 
 // wake has the connection take a turn, once there is one: the account is
@@ -467,17 +469,28 @@ func (p *streamPath) wake() {
 	}
 }
 
+func (p *streamPath) release() {
+	if p.unsubscribe != nil {
+		p.unsubscribe()
+		p.unsubscribe = nil
+		p.link = nil
+	}
+}
+
 func (p *streamPath) of(l *link.Link) *cc.Estimator {
+	if l != p.link {
+		p.release()
+		if l != nil {
+			p.link = l
+			l.WantReports(link.ReportEvery) // and with the connection's own reports (ReportNow)
+			p.unsubscribe = l.OnReport(p.wake)
+		}
+	}
 	if l == nil {
 		if p.none == nil {
 			p.none = cc.New()
 		}
 		return p.none
-	}
-	if l != p.link {
-		p.link = l
-		l.WantReports(link.ReportEvery) // and between those, one with each of the connection's own (ReportNow)
-		l.OnReport(p.wake)
 	}
 	return l.Steady()
 }
@@ -580,13 +593,14 @@ func (c *Client) streamConn(need crypto.Caps) *clientStreams {
 	}
 	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server, exact: exact}
 	cs.conn = rstream.New(rstream.Config{
-		Client:     true,
-		ExactTally: exact,
-		StreamRate: l.Has(crypto.CapStreamRate),
-		Send:       func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
-		MaxPacket:  c.maxStreamPacket,
-		Overhead:   l.StreamOverhead(),
-		Path:       func() *cc.Estimator { return cs.path.of(c.currentLink()) },
+		Client:      true,
+		ExactTally:  exact,
+		StreamRate:  l.Has(crypto.CapStreamRate),
+		Send:        func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
+		MaxPacket:   c.maxStreamPacket,
+		Overhead:    l.StreamOverhead(),
+		Path:        func() *cc.Estimator { return cs.path.of(c.currentLink()) },
+		ReleasePath: cs.path.release,
 		Reporting: func(again bool) {
 			if l := c.currentLink(); l != nil {
 				l.ReportNow(again)

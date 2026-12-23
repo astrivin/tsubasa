@@ -186,7 +186,7 @@ type Link struct {
 	nRecovered atomic.Uint64 // of those, rebuilt from FEC repairs (loss masked)
 	nRebuilt   atomic.Uint64 // the peer's packets rebuilt from repairs, whatever they held (Rebuilt)
 	timed      atomic.Bool   // what this end sends is reported on: its sends are recorded (sealOn)
-	onReport   atomic.Pointer[[]func()]
+	onReport   atomic.Pointer[[]*reportHook]
 	useGot     atomic.Uint64 // with several paths: packets that arrived on the paths the peer's traffic comes by
 	useOf      atomic.Uint64 // and how many numbers the peer used on them meanwhile (Arrived)
 

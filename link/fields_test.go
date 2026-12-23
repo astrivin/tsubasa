@@ -435,3 +435,22 @@ func TestReportsKeepToTheTimeWanted(t *testing.T) {
 		t.Fatal("a slower asking took the place of a faster")
 	}
 }
+
+func TestReportSubscriptions(t *testing.T) {
+	l, _ := pair(t)
+	var a, b int
+	stop := l.OnReport(func() { a++ })
+	last := l.OnReport(func() { b++ })
+	stop()
+	stop()
+	for _, hook := range *l.onReport.Load() {
+		hook.wake()
+	}
+	if a != 0 || b != 1 {
+		t.Fatalf("callbacks after removal: %d, %d", a, b)
+	}
+	last()
+	if len(*l.onReport.Load()) != 0 {
+		t.Fatal("retained callbacks")
+	}
+}

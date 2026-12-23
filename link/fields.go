@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"math"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -456,23 +457,41 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 	}
 	l.pathAcked(a.Path, now)
 	if fs := l.onReport.Load(); fs != nil && wake {
-		for _, f := range *fs {
-			f()
+		for _, hook := range *fs {
+			hook.wake()
 		}
 	}
 }
 
-// OnReport has f called, too, when a report of this end's sending has been
-// taken: for a sender that waits on the path's account to let it send more.
-func (l *Link) OnReport(f func()) {
+type reportHook struct{ wake func() }
+
+// OnReport wakes a sender when a report arrives. The returned function
+// removes this registration. A report already in progress can still wake it.
+func (l *Link) OnReport(f func()) func() {
+	hook := &reportHook{f}
 	for {
 		old := l.onReport.Load()
-		var fs []func()
+		var fs []*reportHook
 		if old != nil {
 			fs = append(fs, *old...)
 		}
-		fs = append(fs, f)
+		fs = append(fs, hook)
 		if l.onReport.CompareAndSwap(old, &fs) {
+			return func() { l.removeReportHook(hook) }
+		}
+	}
+}
+
+func (l *Link) removeReportHook(hook *reportHook) {
+	for {
+		old := l.onReport.Load()
+		i := slices.Index(*old, hook)
+		if i < 0 {
+			return
+		}
+		// Readers use immutable snapshots without a lock.
+		next := slices.Delete(slices.Clone(*old), i, i+1)
+		if l.onReport.CompareAndSwap(old, &next) {
 			return
 		}
 	}

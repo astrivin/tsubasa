@@ -59,6 +59,8 @@ type Config struct {
 	// each turn: the round trip, how much may be on its way, how fast to
 	// send, how much arrives. It may become another path's.
 	Path func() *cc.Estimator
+	// ReleasePath detaches the last path when the connection loop exits.
+	ReleasePath func()
 	// Reporting, when set, is called when a report of what has arrived is
 	// about to go, before MaxPacket is read for the packet that takes it:
 	// the tunnel's own report goes with it. again says the report repeats
@@ -644,6 +646,9 @@ func (c *Conn) signal() {
 }
 
 func (c *Conn) run() {
+	if c.cfg.ReleasePath != nil {
+		defer c.cfg.ReleasePath()
+	}
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	for {
