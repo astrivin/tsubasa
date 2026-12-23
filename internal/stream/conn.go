@@ -145,10 +145,14 @@ var (
 )
 
 const (
+	resetStopped     = 4 // data for a stream closed here
+	resetStreamLimit = 5 // too many concurrent streams
+)
+
+const (
 	ackEvery      = 8 // acknowledge at once after this many packets that ask for one
 	inQueue       = 4096
 	maxPTOProbes  = 2
-	resetStopped  = 4         // reset code: data for a stream closed here
 	maxShortBurst = 256 << 10 // a burst after a pause this short goes out within a quarter round trip
 	maxBatch      = 64        // packets handed to SendBatch at once, at most
 	// pacingQuantum: packets due within this go out together, one wakeup and
@@ -922,6 +926,10 @@ func (c *Conn) peerStream(id uint64) *Stream {
 		}
 	}
 	if n >= c.cfg.MaxStreams {
+		// Data can precede OPEN. Remember the refusal so later frames
+		// cannot open the stream and lateData returns its credit once.
+		c.forgotten[id] = goneStream{at: time.Now()}
+		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: id, code: resetStreamLimit})
 		return nil
 	}
 	s := newStream(c, id, "", false)

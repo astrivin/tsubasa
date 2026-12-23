@@ -406,6 +406,68 @@ func TestResetReachesThePeer(t *testing.T) {
 	}
 }
 
+func TestStreamLimitResetsOnlyTheExcessStream(t *testing.T) {
+	h := newHand(t, false)
+	h.b.cfg.MaxStreams = 1
+	first, _ := h.a.Open("one:1")
+	h.trip(nil, nil)
+	peer := h.peer()
+
+	excess, _ := h.a.Open("two:2")
+	_, _ = excess.Write([]byte("abc"))
+	h.trip(nil, nil)
+	if _, err := excess.Write([]byte("d")); !errors.Is(err, ErrReset) {
+		t.Fatalf("write on excess stream: %v, want reset", err)
+	}
+	if h.b.connConsumed != 3 || len(h.b.streams) != 1 {
+		t.Fatalf("consumed %d bytes, %d streams left", h.b.connConsumed, len(h.b.streams))
+	}
+	_, _ = first.Write([]byte("still open"))
+	_ = first.CloseWrite()
+	_ = peer.CloseWrite()
+	h.trip(nil, nil)
+	if got := string(taken(peer)); got != "still open" {
+		t.Fatalf("first stream got %q", got)
+	}
+	h.wait(h.a.cfg.MaxAckDelay) // acknowledge the peer's FIN before reaping it
+	h.trip(nil, nil)
+	h.b.reap()
+	if h.b.stream(first.ID()) != nil {
+		t.Fatal("first stream still occupies its slot")
+	}
+	next, _ := h.a.Open("three:3")
+	h.trip(nil, nil)
+	if got := h.peer().ID(); got != next.ID() {
+		t.Fatalf("accepted stream %d, want %d", got, next.ID())
+	}
+}
+
+// Data may precede OPEN. A slot becoming available must not revive a
+// refused stream, and the same bytes must only be credited once.
+func TestStreamLimitBeforeOpen(t *testing.T) {
+	for _, typ := range []byte{fStream, fDatagram} {
+		c := newConn(Config{MaxStreams: 1})
+		c.peerStream(1)
+		early := frame{typ: typ, id: 3, data: []byte("abc")}
+		c.onFrames(1, []frame{early, early}, time.Now())
+		if len(c.ctrl) != 1 || c.ctrl[0] != (ctrlFrame{typ: fReset, id: 3, code: resetStreamLimit}) {
+			t.Fatalf("frame %d: expected one reset, got %+v", typ, c.ctrl)
+		}
+		delete(c.streams, 1)
+		c.onFrames(2, []frame{{typ: fOpen, id: 3, addr: "x:1"}, early}, time.Now())
+		if len(c.streams) != 0 || len(c.ctrl) != 1 {
+			t.Fatalf("frame %d: late OPEN revived or reset the stream again", typ)
+		}
+		want := uint64(0)
+		if typ == fStream {
+			want = 3
+		}
+		if c.connRecvd != want || c.connConsumedBase != want {
+			t.Fatalf("frame %d: received %d, consumed %d, want %d", typ, c.connRecvd, c.connConsumedBase, want)
+		}
+	}
+}
+
 // A reader that stops holds the writer back at the window; once it reads, all of it comes.
 func TestFlowControlHoldsAndReleases(t *testing.T) {
 	small := func(c *Config) { c.StreamWindow, c.ConnWindow, c.SendBuffer = 64<<10, 256<<10, 64<<10 }
