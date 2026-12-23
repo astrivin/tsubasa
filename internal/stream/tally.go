@@ -402,11 +402,16 @@ func (c *Conn) validCounts(t *tally) bool {
 // onTally takes a report: everything the sender knows of which of its
 // packets the far end has.
 func (c *Conn) onTally(t *tally, now time.Time) {
-	if t.exact != c.cfg.ExactTally || (t.exact && !c.validCounts(t)) {
+	if t.exact != c.cfg.ExactTally {
 		return
 	}
+	// After a restart, old and new stripes can share numbers but have
+	// different sizes. Detect the lost connection before comparing them.
 	if t.largest > c.pn {
 		c.gone()
+		return
+	}
+	if t.exact && !c.validCounts(t) {
 		return
 	}
 	was := c.far

@@ -147,6 +147,36 @@ func TestStripeFlightMatchesPacketHistory(t *testing.T) {
 	}
 }
 
+func TestRestartWithOverlappingStripesSignalsGone(t *testing.T) {
+	h := newHand(t, true)
+	s, _ := h.a.Open("target:1")
+	h.trip(nil, nil)
+	h.peer().Write(make([]byte, 64<<10))
+	for range 6 {
+		h.trip(nil, nil)
+	}
+	if len(taken(s)) != 64<<10 {
+		t.Fatal("old response incomplete")
+	}
+	// The server lost its history. Its first small response reuses the
+	// first packet number of the previous, much larger response.
+	h.b.Close()
+	h.b = newConn(h.b.cfg)
+	h.a.pingDue = true
+	h.trip(nil, nil)
+	next, err := h.a.Open("new:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.trip(nil, nil)
+	h.peer().Write([]byte("next"))
+	h.trip(nil, nil)
+	h.trip(nil, nil)
+	if !h.b.closed || next.err != ErrClosed {
+		t.Fatalf("server closed=%v, client error=%v", h.b.closed, next.err)
+	}
+}
+
 func TestImpossibleStripeCountsDoNotAcknowledgeData(t *testing.T) {
 	h := newHand(t, false)
 	s, _ := h.a.Open("x:1")
