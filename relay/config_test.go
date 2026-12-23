@@ -11,6 +11,22 @@ import (
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
+func TestParseRate(t *testing.T) {
+	for input, want := range map[string]int64{
+		"": 0, "0": 0, "none": 0, "0.001k": 1, "800k": 800000,
+		"20M": 20e6, " 100m ": 100e6, "1.5G": 15e8,
+	} {
+		if got, err := ParseRate(input); err != nil || got != want {
+			t.Errorf("ParseRate(%q) = %d, %v, want %d", input, got, err, want)
+		}
+	}
+	for _, input := range []string{"NaNM", "InfG", "-Infk", "-1M", "0M", "0.0001k", "1e12G", "1e308G", "10", "10T"} {
+		if got, err := ParseRate(input); err == nil {
+			t.Errorf("ParseRate(%q) = %d, want error", input, got)
+		}
+	}
+}
+
 func TestConfigValidateIncludesEffectiveWireOverheads(t *testing.T) {
 	cfg := Config{
 		PSK:       crypto.DerivePSK("config validation test psk, long enough"),

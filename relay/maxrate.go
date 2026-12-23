@@ -20,10 +20,11 @@ func ParseRate(s string) (int64, error) {
 	}
 	mult := map[byte]float64{'k': 1e3, 'K': 1e3, 'm': 1e6, 'M': 1e6, 'g': 1e9, 'G': 1e9}[s[len(s)-1]]
 	v, err := strconv.ParseFloat(s[:len(s)-1], 64)
-	if mult == 0 || err != nil || v <= 0 || math.IsInf(v, 0) || v*mult > math.MaxInt64/2 {
-		return 0, fmt.Errorf("rate %q: want a number and k, M or G (bits a second), as 100M", s)
+	// Check the scaled rate before truncating it. NaN fails the range check.
+	if rate := v * mult; err == nil && rate >= 1 && rate <= math.MaxInt64/2 {
+		return int64(rate), nil
 	}
-	return int64(v * mult), nil
+	return 0, fmt.Errorf("rate %q: want a number and k, M or G (at least 1 bit a second), as 100M", s)
 }
 
 // rateLine holds the stream connections that share a MaxRate to it: each
