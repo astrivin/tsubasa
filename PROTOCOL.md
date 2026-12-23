@@ -130,6 +130,7 @@ Version 2 defines these capabilities:
 | 7 | exact tally (fork) | stream reports include the number of arrivals still above the settlement boundary |
 | 8 | stream rate (fork) | the client may request a fixed download rate on a stream connection |
 | 9 | rate on OPEN (fork) | with bit 8, the client may repeat the rate before an early OPEN |
+| 10 | stream continuation (fork) | with bit 3, a client can require a live stream connection |
 
 Bits 7 and 8 are independent extensions of this fork. Each requires streams
 and both ends announcing that bit. Without bit 7 both ends use the standard
@@ -252,10 +253,20 @@ the encryption, so an observer sees only the packet's length.
 | 0x0D | NACK | `n u8 \| n × (generation u32 \| have u16 \| try u8)` |
 | 0x0E | KEM | `kind u8 \| n u8 \| index u8 \| seed u32 \| length u8 \| data[length]` |
 | 0x0F | STREAM | `length u16 \| token u32 \| packet[length]`: one packet of the stream layer (bit 3), which acknowledges and repairs its own; `token` names the client's stream connection, which outlives any one session |
+| 0x11 | STREAM_RESUME | same layout as STREAM, requires an existing token (bits 3 and 10) |
 
 A receiver ignores a frame whose type it does not know, and takes the fields
 behind it all the same. (0x06, 0x09, 0x0A, 0x0B and 0x10 were frames of
 version 1, and are not used.)
+
+When both ends negotiate bit 10, the client uses STREAM_RESUME after
+receiving a reply for the token or moving it to another session. Before
+either event, any packet of the first flight can create the connection,
+including one that arrives out of order. A server missing the token answers
+each continuation with the stream layer's GONE report and discards the
+packet before acting on its contents. The client closes the lost connection.
+New requests use a fresh token and negotiate their own rate. Existing
+requests are never replayed. Both frame types use the same packet format.
 
 Inside a STREAM packet, the client may request a fixed download target with
 `STREAM_RATE = 0x10 | bits-per-second (unsigned varint)`. This type belongs

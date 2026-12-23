@@ -127,10 +127,11 @@ const CapHops Caps = 1 << 6
 // Optional stream extensions. A session uses them only by mutual agreement.
 const CapExactTally Caps = 1 << 7
 const CapStreamRate Caps = 1 << 8
-const CapRateOnOpen Caps = 1 << 9 // STREAM_RATE can accompany a later OPEN
+const CapRateOnOpen Caps = 1 << 9    // STREAM_RATE can accompany a later OPEN
+const CapStreamResume Caps = 1 << 10 // a continuation requires live state at the server
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapExactTally | CapStreamRate | CapRateOnOpen
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapExactTally | CapStreamRate | CapRateOnOpen | CapStreamResume
 
 // Optional handshake fields.
 const (

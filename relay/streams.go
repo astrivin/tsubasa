@@ -84,6 +84,14 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 	s.streamMu.Lock()
 	st := s.streamConns[k]
 	s.streamMu.Unlock()
+	if ev.Resume && st == nil {
+		// Reject before processing any OPEN or data, even if the old and
+		// new packet numbers would overlap. Repeat if GONE was lost.
+		if ctx.Err() == nil && !ss.key.removed.Load() {
+			_ = s.sendStream(ss, ev.Token, rstream.GonePacket(), true)
+		}
+		return
+	}
 	if st == nil {
 		if ctx.Err() != nil {
 			// The server is stopping: one started now would end at once, and
@@ -135,7 +143,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 			ExactTally:   ss.link.Has(crypto.CapExactTally),
 			StreamRate:   ss.link.Has(crypto.CapStreamRate),
 			RateOnce:     !ss.link.Has(crypto.CapRateOnOpen),
-			Send:         func(p []byte, filler bool) error { return s.sendStream(st, token, p, filler) },
+			Send:         func(p []byte, filler bool) error { return s.sendStream(st.cur.Load(), token, p, filler) },
 			SendBatch:    sendBatch,
 			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },
 			Overhead:     ss.link.StreamOverhead(),
@@ -160,8 +168,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	return st
 }
 
-func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bool) error {
-	ss := st.cur.Load()
+func (s *Server) sendStream(ss *serverSession, token uint32, p []byte, filler bool) error {
 	w, err := ss.link.EncodeStream(token, p, filler)
 	if err != nil {
 		return err
@@ -445,6 +452,8 @@ func (s *Server) closeStreams() {
 type clientStreams struct {
 	conn       *rstream.Conn
 	token      uint32
+	origin     uint32      // session where this token was created
+	confirmed  atomic.Bool // the server has answered on this token
 	server     string
 	exact      bool
 	repeatRate bool
@@ -603,7 +612,7 @@ func (c *Client) streamConn(need crypto.Caps) *clientStreams {
 	if _, err := rand.Read(tb[:]); err != nil {
 		return nil
 	}
-	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server, exact: exact,
+	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), origin: l.ID(), server: server, exact: exact,
 		repeatRate: c.cfg.DownloadRate > 0 && l.Has(crypto.CapRateOnOpen)}
 	cs.conn = rstream.New(rstream.Config{
 		Client:      true,
@@ -663,7 +672,13 @@ func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
 	c.mu.Unlock()
-	w, err := l.EncodeStream(cs.token, p, filler)
+	// The first flight can arrive out of order. Until a reply, any packet
+	// on the original session may create the token. A new session never may.
+	encode := l.EncodeStream
+	if cs.origin != l.ID() || cs.confirmed.Load() {
+		encode = l.EncodeStreamResume
+	}
+	w, err := encode(cs.token, p, filler)
 	if err != nil {
 		return err
 	}
@@ -686,6 +701,9 @@ func (c *Client) onStream(ev link.Event) {
 	cs := c.streams
 	c.streamMu.Unlock()
 	if cs != nil && cs.token == ev.Token {
+		if !cs.confirmed.Load() {
+			cs.confirmed.Store(true)
+		}
 		c.down.Add(uint64(len(ev.Data)))
 		cs.conn.Receive(ev.Data)
 	}

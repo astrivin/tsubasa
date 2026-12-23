@@ -432,13 +432,16 @@ func (c *Conn) Close() {
 	})
 }
 
+// GonePacket reports lost state without creating a replacement connection.
+func GonePacket() []byte { return reportPart(nil, []byte{fGone}) }
+
 // gone ends a connection whose far end has been talking to another (this
 // side restarted, or dropped the one it had): its report named a packet this
 // one never sent. GONE goes in a report, which the far end reads whatever it
 // thinks of the packet's numbers.
 func (c *Conn) gone() {
 	c.cfg.Logf("stream: the far end reports packets this connection never sent: it was talking to another; closing")
-	_ = c.cfg.Send(reportPart(nil, []byte{fGone}), true)
+	_ = c.cfg.Send(GonePacket(), true)
 	c.Close()
 }
 

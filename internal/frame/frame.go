@@ -209,7 +209,8 @@ const (
 	// Reliable streams (crypto.CapStream): one packet of the stream layer, which
 	// does its own acknowledgement and retransmission. Token names the client's
 	// stream connection, which outlives any one session.
-	TypeStream Type = 0x0F
+	TypeStream       Type = 0x0F
+	TypeStreamResume Type = 0x11 // same layout, cannot create a new stream connection
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.
@@ -307,6 +308,7 @@ type Frame struct {
 	KEMKind, KEMN, KEMIdx uint8       // KEM (Data holds the symbol)
 	KEMSeed               uint32      // KEM: a repair's coefficient seed
 	Token                 uint32      // STREAM: the client's stream connection; KEEPALIVE (KeepMoved): the session named
+	Resume                bool        // STREAM requires an existing token
 	Keep                  uint8       // KEEPALIVE: KeepMoved where it has that body; 0 with none
 }
 
@@ -619,7 +621,7 @@ func Parse(plain []byte) (Frame, error) {
 			Type: TypeKEM, KEMKind: plain[1], KEMN: plain[2], KEMIdx: plain[3],
 			KEMSeed: binary.BigEndian.Uint32(plain[4:8]), Data: plain[KEMHdr : KEMHdr+n],
 		}, nil
-	case TypeStream:
+	case TypeStream, TypeStreamResume:
 		if len(plain) < StreamHdr {
 			return Frame{}, ErrShort
 		}
@@ -627,7 +629,8 @@ func Parse(plain []byte) (Frame, error) {
 		if StreamHdr+n > len(plain) {
 			return Frame{}, ErrBounds
 		}
-		return Frame{Type: TypeStream, Token: binary.BigEndian.Uint32(plain[3:7]), Data: plain[StreamHdr : StreamHdr+n]}, nil
+		return Frame{Type: TypeStream, Resume: Type(plain[0]) == TypeStreamResume,
+			Token: binary.BigEndian.Uint32(plain[3:7]), Data: plain[StreamHdr : StreamHdr+n]}, nil
 	default:
 		return Frame{}, ErrType
 	}

@@ -97,6 +97,7 @@ type Event struct {
 	Nacks      []frame.NackEntry // EventNack
 	Reply      [][]byte          // EventReply: sealed, ready for the wire
 	Token      uint32            // EventStream: the client's stream connection
+	Resume     bool              // EventStream: only deliver to a live connection
 	// EventPlace: a datagram of the session this one takes the place of, to
 	// be shown to it (MovedTo).
 	InPlaceOf []byte
@@ -716,6 +717,16 @@ func (l *Link) MaxStreamPayload() int {
 // application datagrams: the stream layer repairs and orders its own.
 // filler: the packet has nothing in it that was waiting to be sent.
 func (l *Link) EncodeStream(token uint32, pkt []byte, filler bool) ([]byte, error) {
+	return l.encodeStream(token, pkt, filler, false)
+}
+
+// EncodeStreamResume asks the server to reject a token it no longer knows.
+// Peers without the extension keep the original v2 stream framing.
+func (l *Link) EncodeStreamResume(token uint32, pkt []byte, filler bool) ([]byte, error) {
+	return l.encodeStream(token, pkt, filler, l.Has(crypto.CapStreamResume))
+}
+
+func (l *Link) encodeStream(token uint32, pkt []byte, filler, resume bool) ([]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
@@ -730,6 +741,9 @@ func (l *Link) EncodeStream(token uint32, pkt []byte, filler bool) ([]byte, erro
 	f, err := frame.BuildStream(token, pkt, chunks[0].PadTo)
 	if err != nil {
 		return nil, err
+	}
+	if resume {
+		f[0] = byte(frame.TypeStreamResume)
 	}
 	if l.ps.watched() {
 		l.ps.lastData.Store(time.Now().UnixNano())
@@ -1321,7 +1335,10 @@ func (l *Link) route(f frame.Frame) []Event {
 		}
 		return []Event{ev}
 	case frame.TypeStream:
-		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
+		if f.Resume && !l.Has(crypto.CapStream|crypto.CapStreamResume) {
+			return nil
+		}
+		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token, Resume: f.Resume}}
 	case frame.TypeFecData:
 		if l.dec == nil {
 			evs := l.routeInner(f.Data)
