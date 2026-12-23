@@ -1274,7 +1274,7 @@ func (l *Link) opened(pl []byte, packet crypto.Packet, wire []byte) ([]Event, ar
 			}
 		}
 		l.rmu.Unlock()
-		l.pathHeard(pk.Path)
+		l.OpenPathAt(pk.Path)
 		if traffic && multi {
 			// The peer's traffic makes this a link in use as much as this end's
 			// own does: what this end sends back for it -- repairs, requests for

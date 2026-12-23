@@ -186,9 +186,7 @@ func fakeTCPFurtherPathsWithSNI(t *testing.T, mtu int) {
 			t.Fatal("no echo over the TLS-shaped paths")
 		}
 	}
-	if n := len(cli.Paths()); n != 3 {
-		t.Fatalf("%d paths, want 3", n)
-	}
+	waitFor(t, func() bool { return len(cli.Paths()) == 3 })
 	if n := sessionCount(srv); n != 1 {
 		t.Fatalf("the further path handshakes created %d sessions, want 1", n)
 	}
@@ -244,12 +242,13 @@ func TestFakeTCPFailedCandidateKeepsTheSession(t *testing.T) {
 	defer srvConn.Close()
 	srv := NewServer(srvConn, startEcho(ctx, t), cfg)
 	go srv.Run(ctx)
-	w, l, err := dialHandshake(t.Context(), srvConn.LocalAddr().(*net.UDPAddr), cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if n := len(l.Paths()); n != 2 {
+	app := udpListen(t)
+	defer app.Close()
+	cli := NewClient(app, srvConn.LocalAddr().(*net.UDPAddr), cfg, 0)
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	waitFor(t, func() bool { return calls.Load() == 4 && len(cli.Paths()) == 2 })
+	if n := len(cli.Paths()); n != 2 {
 		t.Fatalf("%d paths remain after two candidates failed, want 2", n)
 	}
 	if sessionCount(srv) != 1 {
@@ -362,6 +361,7 @@ func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
 		return countedFirewallRule{closed: &closed}, nil
 	}
 	ready := make(chan struct{})
+	var stopped atomic.Int32
 	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
 		switch calls.Add(1) {
 		case 1:
@@ -369,6 +369,7 @@ func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
 		case 4:
 			close(ready)
 		}
+		defer stopped.Add(1)
 		select {
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
@@ -385,11 +386,31 @@ func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
 		cancel()
 		t.Fatalf("candidates did not all start: %v", <-done)
 	}
-	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.Canceled) || closed.Load() != 1 {
-			t.Fatalf("Start returned %v and released %d rules", err, closed.Load())
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("startup waited for candidate paths")
+	}
+	stoppedBeforeCleanup(t, cancel, cli)
+	conn, err := net.DialUDP("udp", nil, app.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rig := &lookRig{client: cli, app: conn}
+	if len(cli.Paths()) != 1 || !rig.echo(t, []byte("primary already usable")) {
+		t.Fatal("primary could not carry traffic during candidate dials")
+	}
+	cancel()
+	select {
+	case <-cli.WireClosed():
+		if closed.Load() != 1 || stopped.Load() != 3 {
+			t.Fatalf("released %d rules and stopped %d candidate dials", closed.Load(), stopped.Load())
 		}
 	case <-time.After(time.Second):
 		t.Fatal("candidate dials outlived cancellation")
@@ -616,4 +637,54 @@ func TestFakeTCPServerWireCeiling(t *testing.T) {
 			t.Fatalf("after %v got %d writes, want %d", tc.err, calls, tc.want)
 		}
 	}
+}
+
+func TestFakeTCPReplacedSessionCancelsOnlyOldDials(t *testing.T) {
+	overUDP(t)
+	cfg := probeCfg()
+	cfg.Transport, cfg.Paths = "faketcp", 2
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, app := udpListen(t), udpListen(t)
+	defer srv.Close()
+	defer app.Close()
+	go NewServer(srv, startEcho(ctx, t), cfg).Run(ctx)
+	dial := dialFakeTCPWire
+	pending, stopped := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
+		if calls.Add(1) == 2 {
+			close(pending)
+			<-ctx.Done()
+			close(stopped)
+			return nil, 0, ctx.Err()
+		}
+		return dial(ctx, addr, wait, isn)
+	}
+	cli := NewClient(app, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	select {
+	case <-pending:
+	case <-time.After(time.Second):
+		t.Fatal("candidate dial did not start")
+	}
+	// As in failover, the dial context ends as soon as a winner is installed.
+	cli.hsMu.Lock()
+	dialCtx, endDial := context.WithCancel(ctx)
+	d := cli.dialServer(dialCtx, 0)
+	if d.err == nil {
+		cli.install(d)
+	}
+	endDial()
+	cli.hsMu.Unlock()
+	if d.err != nil {
+		t.Fatal(d.err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("retired session kept dialing")
+	}
+	waitFor(t, func() bool { return len(cli.Paths()) == 2 })
 }

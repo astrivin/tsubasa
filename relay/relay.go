@@ -2994,9 +2994,12 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 	// what tells it that the server hears it at all (link.Silent).
 	l.WantReports(cfg.ackEvery())
 	_ = tun.SetReadDeadline(time.Time{})
-	if n := cfg.paths(); n > 1 && cfg.Transport == "faketcp" {
-		tun = dialFakeTCPPaths(ctx, tun, addr, cfg, obf, l)
-	} else if n > 1 {
+	if cfg.Transport == "faketcp" {
+		// Further flows belong to the installed session, never a losing
+		// failover candidate or its short-lived dial context.
+		return tun, l, nil
+	}
+	if n := cfg.paths(); n > 1 {
 		// The session is made; the other paths are sockets of their own to the same
 		// server, which learns each from the first packet it authenticates on it.
 		var raws []wireConn
@@ -3040,7 +3043,7 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 		}
 		tun = newMultiWire(tun, more)
 		l.OpenPaths(n)
-	} else if cfg.Transport != "faketcp" && !cfg.lookSegments() && cfg.carry == nil {
+	} else if cfg.carry == nil {
 		// One wire, as itself; and a place for the paths a client may come to
 		// add (explore).
 		tun = newMultiWire(tun, nil)
@@ -3123,6 +3126,9 @@ func (c *Client) dialServer(ctx context.Context, idx int) dialed {
 // (make-before-break).
 func (c *Client) install(d dialed) {
 	server, addr, curFakeTCP, tun, l := c.servers[d.idx], d.addr, d.fakeTCP, d.tun, d.link
+	if curFakeTCP && c.cfg.paths() > 1 {
+		tun = startFakeTCPPaths(c.hsCtx, tun, addr, c.cfg, c.obf, l)
+	}
 	now := time.Now()
 	c.mu.Lock()
 	c.serverIdx = d.idx
@@ -3143,6 +3149,9 @@ func (c *Client) install(d dialed) {
 	c.tun, c.link, c.lastHS = tun, l, now
 	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxW, c.calFakeTCP
 	c.mu.Unlock()
+	if m, ok := old.(*fakeTCPPaths); ok {
+		m.cancel() // drain established flows only
+	}
 	if old != nil && oldLink != nil && sameServer {
 		l.InheritFEC(oldLink) // what the server asked of the old session holds for this one: see fecLoops
 		l.InheritRate(oldLink)

@@ -163,18 +163,31 @@ func fakeTCPBudget(maxWire, mtu int, ipv6 bool) (wire, hello int) {
 	return wire, wire
 }
 
-// dialFakeTCPPaths opens a fixed set of candidate flows in parallel. Each keeps
-// its own TCP state (and TLS hello under a look), while the existing link probes
-// them and carries traffic on one measured best path. A failed candidate does
-// not tear down the established session.
-func dialFakeTCPPaths(ctx context.Context, first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator, l *link.Link) wireConn {
-	n := cfg.paths()
-	wires, errs := make([]wireConn, n-1), make([]error, n-1)
-	var wg sync.WaitGroup
-	for i := range wires {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+// fakeTCPPaths owns the candidate dials for one installed session. A
+// different session can take over while these handshakes are still pending.
+type fakeTCPPaths struct {
+	*multiWire
+	cancel context.CancelFunc
+	dials  sync.WaitGroup
+}
+
+func (m *fakeTCPPaths) Close() error {
+	m.cancel()
+	m.dials.Wait()
+	return m.multiWire.Close()
+}
+
+// Start with the primary flow alone. Each further path becomes eligible for
+// traffic only after the wire (including any TLS handshake) is ready.
+func startFakeTCPPaths(parent context.Context, first wireConn, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator, l *link.Link) *fakeTCPPaths {
+	ctx, cancel := context.WithCancel(parent)
+	m := &fakeTCPPaths{multiWire: newMultiWire(first, nil), cancel: cancel}
+	m.fan() // transfer the primary reader before the client starts reading
+	l.Carry(1)
+	cfg.Transport, cfg.MaxWire = "faketcp", l.MaxWire()
+	for i := 1; i < cfg.paths(); i++ {
+		path := uint8(i)
+		m.dials.Go(func() {
 			w, mtu, err := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now()))
 			wire, hello := fakeTCPBudget(cfg.MaxWire, mtu, addr.IP.To4() == nil)
 			if err == nil && wire < cfg.MaxWire {
@@ -184,34 +197,25 @@ func dialFakeTCPPaths(ctx context.Context, first wireConn, addr *net.UDPAddr, cf
 				pathCfg := cfg
 				pathCfg.MaxWire = hello
 				stop := context.AfterFunc(ctx, func() { _ = w.Close() })
-				_, _, err = segmentHandshake(w, pathCfg, &crypto.PathJoin{SID: l.ID(), Path: uint8(i + 1)}, 2*l.HandshakeRTT()+lookResend)
+				_, _, err = segmentHandshake(w, pathCfg, &crypto.PathJoin{SID: l.ID(), Path: path}, 2*l.HandshakeRTT()+lookResend)
 				stop()
 			}
-			if err != nil {
+			if err != nil || ctx.Err() != nil {
 				if w != nil {
 					_ = w.Close()
 				}
-				errs[i] = err
+				if ctx.Err() == nil {
+					cfg.logf("session %d: fake-TCP path %d unavailable: %v", l.ID(), path, err)
+				}
 				return
 			}
 			_ = w.SetReadDeadline(time.Time{})
-			wires[i] = wrapWire(w, cfg, obf)
-		}(i)
+			if m.set(path, wrapWire(w, cfg, obf)) {
+				l.OpenPathAt(path)
+			}
+		})
 	}
-	wg.Wait()
-	mw := newMultiWire(first, nil)
-	l.OpenPaths(n)
-	l.Carry(1)
-	for i, w := range wires {
-		path := uint8(i + 1)
-		if w == nil {
-			l.ClosePath(path)
-			cfg.logf("session %d: fake-TCP path %d unavailable: %v", l.ID(), path, errs[i])
-			continue
-		}
-		mw.set(path, w)
-	}
-	return mw
+	return m
 }
 
 // faketcpServerConn adapts a faketcp.WirePacketConn (netip.AddrPort-addressed) to

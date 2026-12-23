@@ -532,17 +532,17 @@ func (ps *pathSet) severalLocked() {
 // Multipath reports whether the session has more than one path.
 func (l *Link) Multipath() bool { return l.ps.multi.Load() }
 
-// pathHeard notes a packet that arrived on a path: this end may now answer on
-// it.
-func (l *Link) pathHeard(path uint8) {
-	if path == 0 || l.ps.heard[path].Load() {
+// OpenPathAt enables a specific path after its wire is ready or a packet
+// has arrived on it. Other paths may still be opening.
+func (l *Link) OpenPathAt(path uint8) {
+	if path == 0 || path >= crypto.MaxPaths || l.ps.heard[path].Load() {
 		return
 	}
 	l.ps.mu.Lock()
 	l.ps.send[path].open = true
 	l.ps.severalLocked()
-	l.ps.mu.Unlock()
 	l.ps.heard[path].Store(true)
+	l.ps.mu.Unlock()
 	l.WantReports(ReportEvery) // this end chooses among its paths by the other's reports
 }
 
@@ -1124,5 +1124,6 @@ func (l *Link) ClosePath(path uint8) {
 	ps.mu.Lock()
 	l.resetPathLocked(path)
 	ps.send[path].open = false
+	ps.heard[path].Store(false)
 	ps.mu.Unlock()
 }
