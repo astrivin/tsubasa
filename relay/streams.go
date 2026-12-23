@@ -11,7 +11,7 @@ package relay
 //
 // A client's streams belong to a stream connection named by a token the client
 // draws, not to a session: a re-handshake to the same server keeps them, and
-// the server answers on whichever session the client last used.
+// the server answers on the newest session used for that connection.
 
 import (
 	"context"
@@ -63,7 +63,7 @@ const (
 // serverStreams is one client's stream connection on a server.
 type serverStreams struct {
 	conn *rstream.Conn
-	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on
+	cur  atomic.Pointer[serverSession] // newest session seen for this token
 	path streamPath
 
 	// Used by the connection's goroutine alone, for SendBatch.
@@ -97,7 +97,13 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 			return // the user was removed while the packet was in flight
 		}
 	}
-	st.cur.Store(ss)
+	// A packet still draining from the previous session may fill a gap,
+	// but must never move replies back there. Receive workers can race.
+	for cur := st.cur.Load(); ss.born > cur.born; cur = st.cur.Load() {
+		if st.cur.CompareAndSwap(cur, ss) {
+			break
+		}
+	}
 	st.conn.Receive(ev.Data)
 }
 
