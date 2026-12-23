@@ -2046,7 +2046,11 @@ func (c *Client) Start(ctx context.Context) error {
 			c.mu.Lock()
 			l := c.link
 			c.mu.Unlock()
-			if l != nil {
+			if c.currentWireFakeTCP() {
+				// The calibrator outlives this route. Probe up to the configured
+				// budget so a later, larger route can recover its full size.
+				cs.MaxWire = c.cfg.MaxWire - fakeTCPWireOverhead
+			} else if l != nil {
 				cs.MaxWire = l.Params().MaxWire
 			} else {
 				cs.MaxWire = c.cfg.linkConfig().MaxWire
@@ -2661,7 +2665,9 @@ func (c *Client) applyCalibration(win sizing.Window, maxWire int) {
 	}
 	if err := l.SetWindow(win, maxWire); err != nil {
 		c.cfg.logf("self-shape rejected: %v", err)
+		return
 	}
+	maxWire = l.MaxWire()
 	if tun != nil {
 		if _, err := tun.Write(l.EncodeShapeCfg(win, maxWire)); err != nil {
 			c.cfg.logf("send shapecfg: %v", err)
@@ -2775,6 +2781,7 @@ func (c Config) wayOut(server *net.UDPAddr) (net.IP, error) {
 // survives a reconnect; pass nil to derive a fresh one from cfg.
 func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *link.Link, error) {
 	var wc wireConn
+	var route int
 	if cfg.carry != nil {
 		cc, derr := cfg.carry.dial() // a channel of the chain that carries the session
 		if derr != nil {
@@ -2782,11 +2789,11 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 		}
 		wc = cc
 	} else if cfg.Transport == "faketcp" {
-		fc, derr := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now())) // the wire under TCP headers
+		fc, mtu, derr := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now())) // the wire under TCP headers
 		if derr != nil {
 			return nil, nil, derr
 		}
-		wc = fc
+		wc, route = fc, mtu
 		// An unanswered FakeTCP handshake holds hsMu. Interrupt its read on
 		// cancellation so shutdown can acquire the lock and release the rule.
 		stop := context.AfterFunc(ctx, func() { _ = fc.Close() })
@@ -2800,13 +2807,18 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 		wc = udp
 	}
 	cfg = cfg.linkConfigFor(addr)
+	helloCfg := cfg
+	if cfg.Transport == "faketcp" {
+		cfg.MaxWire, helloCfg.MaxWire = fakeTCPBudget(cfg.MaxWire, route, addr.IP.To4() == nil)
+		cfg.logf("faketcp: route MTU %d, wire limit %d", route, cfg.MaxWire)
+	}
 	var tun wireConn
 	var sess *crypto.Session
 	var rtt time.Duration
 	var err error
 	if cfg.lookSegments() {
 		// Under TCP headers the look's handshake is a TLS one, in segments.
-		sess, rtt, err = handshakeSegments(wc, cfg)
+		sess, rtt, err = handshakeSegments(wc, helloCfg)
 		tun = wrapWire(wc, cfg, obf)
 	} else if cfg.lookQUIC() {
 		// The handshake is a flight of its own on the bare socket; what wraps the
@@ -2825,6 +2837,9 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 	if err != nil {
 		tun.Close()
 		return nil, nil, err
+	}
+	if cfg.Transport == "faketcp" {
+		l.CapWireSize()
 	}
 	l.JudgeOn(cfg.judgeOn)
 	l.SetHandshakeRTT(rtt)
@@ -2996,13 +3011,17 @@ func (c *Client) handshake() error {
 		// this makes the switch genuinely lossless.
 		go c.drainOld(old, oldLink)
 	}
-	if haveCalib { // restore shaping immediately on the fresh session
-		calW := calibratedMaxWire(calMaxW, calFakeTCP, curFakeTCP)
-		if err := l.SetWindow(calWin, calW); err != nil {
-			c.cfg.logf("replay shape: %v", err)
+	// Constrain the return path before the first calibration, including when
+	// calibration is disabled. A replay cannot lift the new route's ceiling.
+	if haveCalib || (curFakeTCP && l.MaxWire() < c.cfg.MaxWire-fakeTCPWireOverhead) {
+		if haveCalib {
+			calW := calibratedMaxWire(calMaxW, calFakeTCP, curFakeTCP)
+			if err := l.SetWindow(calWin, calW); err != nil {
+				c.cfg.logf("replay shape: %v", err)
+			}
 		}
-		if _, err := tun.Write(l.EncodeShapeCfg(calWin, calW)); err != nil {
-			c.cfg.logf("replay shapecfg: %v", err)
+		if _, err := tun.Write(l.EncodeShapeCfg(l.Params().Win, l.MaxWire())); err != nil {
+			c.cfg.logf("send shapecfg: %v", err)
 		}
 	}
 	c.cfg.logf("tunnel up, session %d -> %v", l.ID(), addr)
@@ -3296,7 +3315,7 @@ func (c *Client) probeFakeTCP() {
 	}
 	cfg := c.cfg
 	cfg.Transport = "faketcp" // what the switch will dial with, token and all
-	wc, err := dialFakeTCPWire(c.hsCtx, c.currentServer(), 3*time.Second, cfg.synISN(time.Now()))
+	wc, _, err := dialFakeTCPWire(c.hsCtx, c.currentServer(), 3*time.Second, cfg.synISN(time.Now()))
 	if err != nil {
 		return
 	}

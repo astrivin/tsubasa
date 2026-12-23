@@ -36,14 +36,14 @@ func TestFakeTCPShutdownClosesDrainingWiresAndDestinationRule(t *testing.T) {
 	overUDP(t)
 	dial := dialFakeTCPWire
 	var wires []*watchedFakeTCPWire
-	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
-		w, err := dial(ctx, addr, wait, isn)
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
+		w, mtu, err := dial(ctx, addr, wait, isn)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		tracked := &watchedFakeTCPWire{wireConn: w}
 		wires = append(wires, tracked)
-		return tracked, nil
+		return tracked, mtu, nil
 	}
 	var opened, closed atomic.Int32
 	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) {
@@ -224,14 +224,18 @@ func TestFakeTCPFailedCandidateKeepsTheSession(t *testing.T) {
 	overUDP(t)
 	dial := dialFakeTCPWire
 	var calls atomic.Int32
-	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
-		if calls.Add(1) == 2 {
-			return nil, errors.New("candidate path unavailable")
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
+		switch calls.Add(1) {
+		case 2:
+			return nil, 0, errors.New("candidate path unavailable")
+		case 3:
+			w, _, err := dial(ctx, addr, wait, isn)
+			return w, 1280, err // connected but too small for this session
 		}
 		return dial(ctx, addr, wait, isn)
 	}
 	cfg := probeCfg()
-	cfg.Transport, cfg.Paths = "faketcp", 3
+	cfg.Transport, cfg.Paths = "faketcp", 4
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srvConn := udpListen(t)
@@ -244,7 +248,7 @@ func TestFakeTCPFailedCandidateKeepsTheSession(t *testing.T) {
 	}
 	defer w.Close()
 	if n := len(l.Paths()); n != 2 {
-		t.Fatalf("%d paths remain after one candidate failed, want 2", n)
+		t.Fatalf("%d paths remain after two candidates failed, want 2", n)
 	}
 	if sessionCount(srv) != 1 {
 		t.Fatal("candidate failure lost the established session")
@@ -356,7 +360,7 @@ func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
 		return countedFirewallRule{closed: &closed}, nil
 	}
 	ready := make(chan struct{})
-	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, error) {
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
 		switch calls.Add(1) {
 		case 1:
 			return dial(ctx, addr, wait, isn)
@@ -365,9 +369,9 @@ func TestFakeTCPShutdownDuringCandidateDials(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-time.After(wait):
-			return nil, errors.New("candidate timed out")
+			return nil, 0, errors.New("candidate timed out")
 		}
 	}
 	cli := NewClient(app, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
@@ -403,15 +407,15 @@ func TestFakeTCPShutdownDuringProbe(t *testing.T) {
 	cli := NewClient(app, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
 	probing := make(chan struct{})
 	var calls atomic.Int32
-	dialFakeTCPWire = func(ctx context.Context, _ *net.UDPAddr, wait time.Duration, _ uint32) (wireConn, error) {
+	dialFakeTCPWire = func(ctx context.Context, _ *net.UDPAddr, wait time.Duration, _ uint32) (wireConn, int, error) {
 		if calls.Add(1) == 1 {
 			close(probing)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-time.After(wait):
-			return nil, errors.New("probe timed out")
+			return nil, 0, errors.New("probe timed out")
 		}
 	}
 	startWithin(t, ctx, cli)
@@ -431,5 +435,82 @@ func TestFakeTCPShutdownDuringProbe(t *testing.T) {
 	cli.probeFakeTCP()
 	if calls.Load() != 1 {
 		t.Fatal("probe ran after shutdown")
+	}
+}
+
+func TestFakeTCPRouteBudget(t *testing.T) {
+	for _, tc := range []struct {
+		ipv6                       bool
+		config, route, wire, hello int
+	}{
+		{true, 1452, 1432, 1372, 1372},
+		{true, 1452, 1280, 1220, 1220},
+		{true, 1452, 1500, 1440, 1400},
+		{false, 1452, 1500, 1440, 1400},
+		{false, 1452, 1400, 1360, 1360},
+		{true, 1360, 1432, 1348, 1348},
+		{true, 1452, 0, 1440, 1220},
+		{false, 1452, 0, 1440, 1400},
+	} {
+		cfg := Config{Transport: "faketcp", MaxWire: tc.config}
+		wire, hello := fakeTCPBudget(cfg.linkConfig().MaxWire, tc.route, tc.ipv6)
+		if wire != tc.wire || min(hello, mimic.TLSSegment) != tc.hello {
+			t.Errorf("%+v: wire %d, handshake budget %d", tc, wire, hello)
+		}
+	}
+}
+
+// A smaller route must protect both directions before calibration runs.
+// A new link gets a fresh limit even if an old calibration is replayed.
+func TestFakeTCPRouteChange(t *testing.T) {
+	overUDP(t)
+	dial := dialFakeTCPWire
+	var mtu atomic.Int32
+	mtu.Store(1412) // IPv4 test transport, same payload as IPv6 MTU 1432
+	dialFakeTCPWire = func(ctx context.Context, addr *net.UDPAddr, wait time.Duration, isn uint32) (wireConn, int, error) {
+		w, _, err := dial(ctx, addr, wait, isn)
+		return w, int(mtu.Load()), err
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wire, app := udpListen(t), udpListen(t)
+	defer wire.Close()
+	defer app.Close()
+	cfg := probeCfg()
+	cfg.Transport, cfg.Look, cfg.LookName = "faketcp", "tls", "example.org"
+	srv := NewServer(wire, startEcho(ctx, t), cfg)
+	go srv.Run(ctx)
+	cli := NewClient(app, wire.LocalAddr().(*net.UDPAddr), cfg, 0)
+	startWithin(t, ctx, cli)
+	stoppedBeforeCleanup(t, cancel, cli)
+	check := func(want int) {
+		t.Helper()
+		cli.mu.Lock()
+		l := cli.link
+		cli.mu.Unlock()
+		if got := l.MaxWire(); got != want {
+			t.Fatalf("client wire %d, want %d", got, want)
+		}
+		waitFor(t, func() bool {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			ss := srv.sessions[l.ID()]
+			return ss != nil && ss.link.MaxWire() == want
+		})
+	}
+	check(1372)
+	cli.applyCalibration(sizing.Window{}, 1300)
+	check(1300)
+	cli.applyCalibration(sizing.Window{}, 1440)
+	check(1372)
+	for _, tc := range []struct{ route, want int }{{1500, 1440}, {1350, 1310}} {
+		mtu.Store(int32(tc.route))
+		cli.hsMu.Lock()
+		err := cli.handshake()
+		cli.hsMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(tc.want)
 	}
 }

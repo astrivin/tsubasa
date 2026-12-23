@@ -452,3 +452,23 @@ func TestFECLinkRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestWireCapSurvivesWindowChanges(t *testing.T) {
+	l, _ := pair(t)
+	win := l.Params().Win
+	if err := l.SetWindow(win, 1372); err != nil {
+		t.Fatal(err)
+	}
+	l.CapWireSize()
+	l.EnableFEC(8, 1)
+	for _, tc := range []struct{ requested, want int }{
+		{1440, 1372}, {1300, 1300}, {0, 1300}, {1440, 1372},
+	} {
+		if err := l.SetWindow(win, tc.requested); err != nil {
+			t.Fatal(err)
+		}
+		if l.MaxWire() != tc.want || l.Params().MaxWire != tc.want-fecMTUReserve || l.MaxStreamPayload()+l.StreamOverhead() != tc.want {
+			t.Fatalf("request %d: wire %d, FEC %d, stream %d", tc.requested, l.MaxWire(), l.Params().MaxWire, l.MaxStreamPayload())
+		}
+	}
+}

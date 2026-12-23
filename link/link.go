@@ -144,6 +144,7 @@ type Link struct {
 	pmu          sync.RWMutex
 	p            sizing.Params
 	baseMaxWire  int
+	wireLimit    int // optional upper bound before FEC reservation
 	fecOn        bool
 	obfsOverhead int // extra wire bytes the outer obfuscation adds (0 if off)
 
@@ -369,6 +370,21 @@ func (l *Link) Params() sizing.Params {
 	return l.p
 }
 
+// CapWireSize makes the current wire budget a ceiling for future shaping
+// updates. Called at setup for transports with a per-connection limit.
+func (l *Link) CapWireSize() {
+	l.pmu.Lock()
+	l.wireLimit = l.baseMaxWire
+	l.pmu.Unlock()
+}
+
+// MaxWire includes the space reserved for repairs, as SetWindow expects.
+func (l *Link) MaxWire() int {
+	l.pmu.RLock()
+	defer l.pmu.RUnlock()
+	return l.baseMaxWire
+}
+
 // SetWindow atomically updates the forbidden window (and MaxWire, if > 0),
 // preserving the FEC overhead/MTU adjustments.
 func (l *Link) SetWindow(win sizing.Window, maxWire int) error {
@@ -377,6 +393,9 @@ func (l *Link) SetWindow(win sizing.Window, maxWire int) error {
 	baseMaxWire := l.baseMaxWire
 	if maxWire > 0 {
 		baseMaxWire = maxWire
+		if l.wireLimit > 0 {
+			baseMaxWire = min(baseMaxWire, l.wireLimit)
+		}
 	}
 	np := l.p
 	np.Win = win

@@ -1016,8 +1016,9 @@ func overUDP(t *testing.T) {
 	old := dialFakeTCPWire
 	oldFirewall := holdFakeTCPFirewall
 	holdFakeTCPFirewall = func(netip.AddrPort) (io.Closer, error) { return io.NopCloser(strings.NewReader("")), nil }
-	dialFakeTCPWire = func(_ context.Context, server *net.UDPAddr, _ time.Duration, _ uint32) (wireConn, error) {
-		return net.DialUDP("udp", nil, server)
+	dialFakeTCPWire = func(_ context.Context, server *net.UDPAddr, _ time.Duration, _ uint32) (wireConn, int, error) {
+		w, err := net.DialUDP("udp", nil, server)
+		return w, 0, err
 	}
 	t.Cleanup(func() { dialFakeTCPWire, holdFakeTCPFirewall = old, oldFirewall })
 }

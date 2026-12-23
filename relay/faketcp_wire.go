@@ -16,6 +16,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/faketcp"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/internal/sitestack"
 	"github.com/AFK-in-RL/tsubasa/link"
@@ -128,18 +129,38 @@ func (c *Client) closeFakeTCPFirewall() {
 
 // dialFakeTCP brings up a client fake-TCP wire from the route's source IP and a
 // source port reserved by the kernel; isn is from Config.synISN.
-func dialFakeTCP(ctx context.Context, server *net.UDPAddr, timeout time.Duration, isn uint32) (wireConn, error) {
+func dialFakeTCP(ctx context.Context, server *net.UDPAddr, timeout time.Duration, isn uint32) (wireConn, int, error) {
 	probe, err := (&net.Dialer{}).DialContext(ctx, "udp", server.String()) // no packet sent; just resolves the source IP
 	if err != nil {
-		return nil, fmt.Errorf("faketcp: route to %v: %w", server, err)
+		return nil, 0, fmt.Errorf("faketcp: route to %v: %w", server, err)
 	}
 	local := probe.LocalAddr().(*net.UDPAddr)
+	mtu := routeMTU(probe.(*net.UDPConn))
 	_ = probe.Close()
 	lip, ok := netip.AddrFromSlice(local.IP)
 	if !ok {
-		return nil, fmt.Errorf("faketcp: bad local ip %v", local.IP)
+		return nil, 0, fmt.Errorf("faketcp: bad local ip %v", local.IP)
 	}
-	return faketcp.DialContext(ctx, lip.Unmap(), 0, toAddrPort(server), isn, timeout)
+	w, err := faketcp.DialContext(ctx, lip.Unmap(), 0, toAddrPort(server), isn, timeout)
+	return w, mtu, err
+}
+
+// maxWire already excludes the 12 extra bytes of TCP over UDP. The kernel
+// reports a full IP packet. With no IPv6 route information, only the TLS
+// handshake falls back to the minimum; calibration can still use larger data.
+func fakeTCPBudget(maxWire, mtu int, ipv6 bool) (wire, hello int) {
+	if mtu <= 0 {
+		if ipv6 {
+			return maxWire, min(maxWire, mimic.MinTLSSegment)
+		}
+		return maxWire, maxWire
+	}
+	headers := 20 + 20 // IP and TCP, no options on data segments
+	if ipv6 {
+		headers = 40 + 20
+	}
+	wire = min(maxWire, mtu-headers)
+	return wire, wire
 }
 
 // dialFakeTCPPaths opens a fixed set of candidate flows in parallel. Each keeps
@@ -154,10 +175,16 @@ func dialFakeTCPPaths(ctx context.Context, first wireConn, addr *net.UDPAddr, cf
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			w, err := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now()))
+			w, mtu, err := dialFakeTCPWire(ctx, addr, 5*time.Second, cfg.synISN(time.Now()))
+			wire, hello := fakeTCPBudget(cfg.MaxWire, mtu, addr.IP.To4() == nil)
+			if err == nil && wire < cfg.MaxWire {
+				err = fmt.Errorf("route MTU %d permits %d bytes, session needs %d", mtu, wire, cfg.MaxWire)
+			}
 			if err == nil && cfg.lookSegments() {
+				pathCfg := cfg
+				pathCfg.MaxWire = hello
 				stop := context.AfterFunc(ctx, func() { _ = w.Close() })
-				_, _, err = segmentHandshake(w, cfg, &crypto.PathJoin{SID: l.ID(), Path: uint8(i + 1)}, 2*l.HandshakeRTT()+lookResend)
+				_, _, err = segmentHandshake(w, pathCfg, &crypto.PathJoin{SID: l.ID(), Path: uint8(i + 1)}, 2*l.HandshakeRTT()+lookResend)
 				stop()
 			}
 			if err != nil {
