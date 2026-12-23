@@ -2080,19 +2080,7 @@ func (c *Client) SwitchTo(i int) error {
 	if i == cur {
 		return nil // already there
 	}
-	c.mu.Lock()
-	c.serverIdx = i
-	c.mu.Unlock()
-	if err := c.handshake(); err != nil {
-		// dialHandshake is make-before-break: a failed attempt leaves the old
-		// wire serving traffic. Keep the advertised active index consistent with
-		// that still-live wire instead of claiming that the failed exit is active.
-		c.mu.Lock()
-		c.serverIdx = cur
-		c.mu.Unlock()
-		return err
-	}
-	return nil
+	return c.handshakeAt(i)
 }
 
 // ActiveServer returns the index of the server/exit currently in use.
@@ -3066,9 +3054,11 @@ func dialHandshake(ctx context.Context, addr *net.UDPAddr, cfg Config, obf *obfs
 var errNoFixedDownload = errors.New("relay: fixed download requires a server with streams and fixed rate support")
 
 func (c *Client) handshake() error {
-	c.mu.Lock()
-	idx := c.serverIdx
-	c.mu.Unlock()
+	return c.handshakeAt(c.ActiveServer())
+}
+
+// Keep the current exit serving until install publishes the new index and wire together.
+func (c *Client) handshakeAt(idx int) error {
 	d := c.dialServer(c.hsCtx, idx)
 	if d.err != nil {
 		return d.err
@@ -3214,7 +3204,7 @@ func (c *Client) install(d dialed) {
 		c.wayOut = ip
 		c.mu.Unlock()
 	}
-	c.streamsAfterHandshake()
+	c.streamsAfterHandshake(server.String(), l)
 }
 
 // arrival is the keepalive a client sends on l when it has moved there from

@@ -497,10 +497,7 @@ type DatagramFlow interface {
 // OpenUDP opens a stream for datagrams to addr (host:port), to which the
 // server keeps a UDP socket.
 func (c *Client) OpenUDP(addr string) (DatagramFlow, error) {
-	if !c.DatagramsAvailable() {
-		return nil, ErrNoStreams
-	}
-	cs := c.streamConn()
+	cs := c.streamConn(crypto.CapStream | crypto.CapDatagram)
 	if cs == nil {
 		return nil, ErrNoStreams
 	}
@@ -511,10 +508,7 @@ func (c *Client) OpenUDP(addr string) (DatagramFlow, error) {
 // It returns at once: what is written goes out with the request, and a target
 // the server cannot reach shows as a reset on the first Read.
 func (c *Client) OpenStream(addr string) (net.Conn, error) {
-	if !c.StreamsAvailable() {
-		return nil, ErrNoStreams
-	}
-	cs := c.streamConn()
+	cs := c.streamConn(crypto.CapStream)
 	if cs == nil {
 		return nil, ErrNoStreams
 	}
@@ -539,15 +533,17 @@ func (c *Client) StreamsOpen() int {
 
 // streamConn returns the stream connection for the current server, starting
 // one if there is none (or the one there was belongs to another server).
-func (c *Client) streamConn() *clientStreams {
-	server := c.currentServer().String()
-	l := c.currentLink()
-	if l == nil {
+func (c *Client) streamConn(need crypto.Caps) *clientStreams {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+	// Check capabilities on the same session that determines stream reuse.
+	c.mu.Lock()
+	server, l := c.sessionOf, c.link
+	c.mu.Unlock()
+	if l == nil || !l.Has(need) {
 		return nil
 	}
 	exact := l.Has(crypto.CapExactTally)
-	c.streamMu.Lock()
-	defer c.streamMu.Unlock()
 	if c.streams != nil {
 		select {
 		case <-c.streams.conn.Done():
@@ -569,7 +565,7 @@ func (c *Client) streamConn() *clientStreams {
 		Client:     true,
 		ExactTally: exact,
 		StreamRate: l.Has(crypto.CapStreamRate),
-		Send:       func(p []byte, filler bool) error { return c.sendStream(cs.token, p, filler) },
+		Send:       func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
 		MaxPacket:  c.maxStreamPacket,
 		Overhead:   l.StreamOverhead(),
 		Path:       func() *cc.Estimator { return cs.path.of(c.currentLink()) },
@@ -612,15 +608,16 @@ func (c *Client) maxStreamPacket() int {
 	return l.MaxStreamPayload()
 }
 
-func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
+func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	c.mu.Lock()
+	if c.link == nil || c.sessionOf != cs.server {
+		c.mu.Unlock()
+		return ErrNoStreams
+	}
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
 	c.mu.Unlock()
-	if l == nil {
-		return ErrNoStreams
-	}
-	w, err := l.EncodeStream(token, p, filler)
+	w, err := l.EncodeStream(cs.token, p, filler)
 	if err != nil {
 		return err
 	}
@@ -651,23 +648,18 @@ func (c *Client) onStream(ev link.Event) {
 // streamsAfterHandshake keeps the stream connection on the new session: a ping
 // on it tells the server where to answer now. A session with another server
 // (failover), or one without streams, ends it.
-func (c *Client) streamsAfterHandshake() {
-	server := c.currentServer().String()
-	l := c.currentLink()
-	ok := c.StreamsAvailable()
+func (c *Client) streamsAfterHandshake(server string, l *link.Link) {
 	c.streamMu.Lock()
 	cs := c.streams
-	if cs != nil && (l == nil || cs.exact != l.Has(crypto.CapExactTally)) {
-		ok = false
-	}
-	if cs != nil && (cs.server != server || !ok) {
+	keep := cs != nil && cs.server == server && l.Has(crypto.CapStream) && cs.exact == l.Has(crypto.CapExactTally)
+	if !keep {
 		c.streams = nil
 	}
 	c.streamMu.Unlock()
 	if cs == nil {
 		return
 	}
-	if cs.server != server || !ok {
+	if !keep {
 		cs.conn.Close()
 		return
 	}

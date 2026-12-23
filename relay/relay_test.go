@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"log"
 	"math/rand"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1136,6 +1138,73 @@ func TestSwitchToFailureKeepsActiveExit(t *testing.T) {
 	}
 	if got := cli.ActiveServer(); got != 0 {
 		t.Fatalf("failed switch changed active exit to %d, want rollback to 0", got)
+	}
+}
+
+// An open during a failed switch must use the same stream connection as
+// before the switch. Hold the candidate dial until that open has finished.
+func TestSwitchToFailureKeepsStreams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	wire, other, app := udpListen(t), udpListen(t), udpListen(t)
+	defer wire.Close()
+	defer other.Close()
+	defer app.Close()
+	cfg := probeCfg()
+	cfg.Streams = true
+	cfg.Dial = func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() { defer b.Close(); _, _ = io.Copy(b, b) }()
+		return a, nil
+	}
+	go NewServer(wire, startEcho(ctx, t), cfg).Run(ctx)
+	entered, release := make(chan struct{}), make(chan struct{})
+	failed := errors.New("candidate unavailable")
+	cfg.Control = func(_, addr string, _ syscall.RawConn) error {
+		if addr == other.LocalAddr().String() {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return failed
+		}
+		return nil
+	}
+	c := NewMultiClient(app, []*net.UDPAddr{wire.LocalAddr().(*net.UDPAddr), other.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	startWithin(t, ctx, c)
+	defer func() { cancel(); <-c.WireClosed() }()
+	first, err := c.OpenStream("first:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	switched := make(chan error, 1)
+	go func() { switched <- c.SwitchTo(1) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	active := c.ActiveServer()
+	second, err := c.OpenStream("second:2")
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := <-switched; !errors.Is(err, failed) || active != 0 || c.ActiveServer() != 0 {
+		t.Fatalf("switch: %v, active during/after: %d/%d", err, active, c.ActiveServer())
+	}
+	for _, s := range []net.Conn{first, second} {
+		_ = s.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := s.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 2)
+		if _, err := io.ReadFull(s, buf); err != nil || string(buf) != "ok" {
+			t.Fatalf("echo after switch: %q, %v", buf, err)
+		}
 	}
 }
 
