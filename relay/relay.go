@@ -3149,10 +3149,23 @@ func (c *Client) install(d dialed) {
 		c.retired[old] = struct{}{}
 	}
 	sameServer := c.sessionOf == server.String()
+	// Declare the effective budget before publishing the link. The first
+	// Tell or arrival carries it even when calibration is off and the
+	// configured size, rather than the route, is the smaller limit.
+	var replayErr error
+	if c.haveCalib {
+		calW := calibratedMaxWire(c.calMaxW, c.calFakeTCP, curFakeTCP)
+		replayErr = l.SetWindow(c.calWin, calW)
+	}
+	if curFakeTCP || c.haveCalib {
+		l.AskShape(l.Params().Win, l.MaxWire())
+	}
 	c.sessionOf = server.String()
 	c.tun, c.link, c.lastHS = tun, l, now
-	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxW, c.calFakeTCP
 	c.mu.Unlock()
+	if replayErr != nil {
+		c.cfg.logf("replay shape: %v", replayErr)
+	}
 	if m, ok := old.(*fakeTCPPaths); ok {
 		m.cancel() // drain established flows only
 	}
@@ -3196,17 +3209,6 @@ func (c *Client) install(d dialed) {
 		// then close. For a same-exit re-handshake the egress IP is unchanged, so
 		// this makes the switch genuinely lossless.
 		go c.drainOld(old, oldLink)
-	}
-	// Constrain the return path before the first calibration, including when
-	// calibration is disabled. A replay cannot lift the new route's ceiling.
-	if haveCalib || (curFakeTCP && l.MaxWire() < c.cfg.MaxWire-fakeTCPWireOverhead) {
-		if haveCalib {
-			calW := calibratedMaxWire(calMaxW, calFakeTCP, curFakeTCP)
-			if err := l.SetWindow(calWin, calW); err != nil {
-				c.cfg.logf("replay shape: %v", err)
-			}
-		}
-		tellTo(tun, l.EncodeShapeCfg(l.Params().Win, l.MaxWire()))
 	}
 	c.cfg.logf("tunnel up, session %d -> %v", l.ID(), addr)
 	if ip, err := c.cfg.wayOut(server); err == nil {
