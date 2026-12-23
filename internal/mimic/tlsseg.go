@@ -373,13 +373,14 @@ type SegAcceptor struct {
 }
 
 type segFlight struct {
-	born   time.Time
-	head   []byte   // the segment a hello begins with
-	others [][]byte // segments that came without one, the hello's second among them perhaps
-	answer [][]byte
-	sentAt time.Time
-	hello  []byte // the hello that was answered
-	done   bool   // refused, or not ours: nothing more is tried
+	born    time.Time
+	head    []byte   // the segment a hello begins with
+	others  [][]byte // segments that came without one, the hello's second among them perhaps
+	answer  [][]byte
+	sentAt  time.Time
+	hello   []byte // the hello that was answered
+	retried bool   // one more assembly after a stale segment on a reused port
+	done    bool   // refused, or not ours: nothing more is tried
 }
 
 // NewSegAcceptor makes the front of srv for a wire of segments. now is the clock;
@@ -452,6 +453,8 @@ func (a *SegAcceptor) Offer(from netip.AddrPort, seg []byte) SegOffered {
 		}
 	}
 	if record == nil {
+		// None of the buffered tails fits this head. Leave space for its own.
+		f.others = nil
 		return SegOffered{Verdict: SegWait}
 	}
 	limit := min(len(f.head), TLSSegment)
@@ -459,6 +462,14 @@ func (a *SegAcceptor) Offer(from netip.AddrPort, seg []byte) SegOffered {
 		limit = min(limit, a.MaxSegment)
 	}
 	segments, sess, key, path, err := a.srv.answerTLSSegments(record, a.Refuse, limit)
+	// An interrupted flow can leave an equal-length tail at this address.
+	// Keep the head for one fresh tail, without extending the flight's life
+	// or retrying an explicit refusal.
+	if want > 0 && !f.retried && errors.Is(err, ErrNotOurs) {
+		f.others = nil
+		f.retried = true
+		return SegOffered{Verdict: SegWait, Err: err}
+	}
 	f.head, f.others = nil, nil
 	switch {
 	case errors.Is(err, ErrRefusedKey):

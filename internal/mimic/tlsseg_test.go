@@ -319,3 +319,30 @@ func TestTLSSegmentsFreshHelloOnReusedAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestTLSSegmentsReuseAfterInterruptedHello(t *testing.T) {
+	psk := testPSK(1)
+	acc := NewSegAcceptor(NewServer([][]byte{psk}, DefaultShape), nil)
+	// Choose two ordinary two-part flights with the same cut.
+	tails := make(map[int][]byte)
+	for range 32 {
+		_, hello, err := StartTLSSegments(tlsTemplate(t), psk, "www.example.org")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hello) != 2 {
+			t.Fatal("expected two segments")
+		}
+		n := len(hello[1])
+		if old := tails[n]; old != nil {
+			acc.Offer(segClient, old)
+			acc.Offer(segClient, hello[0])
+			if o := acc.Offer(segClient, hello[1]); o.Session == nil || o.Verdict != SegAnswered {
+				t.Fatalf("stale tail blocked the next handshake: %v", o.Err)
+			}
+			return
+		}
+		tails[n] = hello[1]
+	}
+	t.Fatal("no equal-length pair")
+}
