@@ -55,7 +55,7 @@ func TestFakeTCPShutdownClosesDrainingWiresAndDestinationRule(t *testing.T) {
 	sctx, stopServer := context.WithCancel(context.Background())
 	defer stopServer()
 	cfg := probeCfg()
-	cfg.Transport = "faketcp"
+	cfg.Transport, cfg.Streams = "faketcp", true
 	srvConn := udpListen(t)
 	defer srvConn.Close()
 	go NewServer(srvConn, startEcho(sctx, t), cfg).Run(sctx)
@@ -75,8 +75,20 @@ func TestFakeTCPShutdownClosesDrainingWiresAndDestinationRule(t *testing.T) {
 	if opened.Load() != 1 || closed.Load() != 0 {
 		t.Fatalf("reconnection changed the destination rule: %d acquired, %d released", opened.Load(), closed.Load())
 	}
+	if !cli.StreamsAvailable() || !cli.DatagramsAvailable() {
+		t.Fatal("live client did not negotiate streams and datagrams")
+	}
 	cancel()
 	<-cli.WireClosed()
+	if cli.StreamsAvailable() || cli.DatagramsAvailable() {
+		t.Fatal("stopped client still advertises streams")
+	}
+	if _, err := cli.OpenStream("example.org:443"); !errors.Is(err, ErrNoStreams) {
+		t.Fatalf("stream after shutdown: %v", err)
+	}
+	if _, err := cli.OpenUDP("example.org:443"); !errors.Is(err, ErrNoStreams) {
+		t.Fatalf("datagram after shutdown: %v", err)
+	}
 	for i, w := range wires {
 		if !w.closed.Load() {
 			t.Errorf("wire %d remained open after WireClosed", i)

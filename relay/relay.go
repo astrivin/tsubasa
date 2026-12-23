@@ -1968,6 +1968,7 @@ type Client struct {
 
 	mu        sync.Mutex
 	serverIdx int
+	stopping  bool // block new streams before closing the existing ones
 	tun       wireConn
 	link      *link.Link
 	lastHS    time.Time
@@ -2307,6 +2308,9 @@ func (c *Client) WireClosed() <-chan struct{} {
 func (c *Client) closeWireOnDone(ctx context.Context, wireDone chan struct{}) {
 	defer close(wireDone)
 	<-ctx.Done()
+	c.mu.Lock()
+	c.stopping = true
+	c.mu.Unlock()
 	c.closeStreams()
 	// Serialize with all make-before-break handshakes. The application side is
 	// caller-owned (and may be reused by a TCP fallback), so only close the wire

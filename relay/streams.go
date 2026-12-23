@@ -503,21 +503,28 @@ func (p *streamPath) of(l *link.Link) *cc.Estimator {
 	return l.Steady()
 }
 
+// The last link stays available to the wire workers as they wind down.
+// Capability checks and actual opens use the same lifetime boundary.
+func (c *Client) streamSession(need crypto.Caps) (string, *link.Link) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping || c.link == nil || !c.link.Has(need) {
+		return "", nil
+	}
+	return c.sessionOf, c.link
+}
+
 // StreamsAvailable says whether the current session carries streams.
 func (c *Client) StreamsAvailable() bool {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
-	return l != nil && l.Has(crypto.CapStream)
+	_, l := c.streamSession(crypto.CapStream)
+	return l != nil
 }
 
 // DatagramsAvailable says whether the session carries UDP as datagrams on
 // streams (crypto.CapDatagram).
 func (c *Client) DatagramsAvailable() bool {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
-	return l != nil && l.Has(crypto.CapStream) && l.Has(crypto.CapDatagram)
+	_, l := c.streamSession(crypto.CapStream | crypto.CapDatagram)
+	return l != nil
 }
 
 // ErrDatagramTooLarge is what SendDatagram returns for a datagram that does
@@ -575,11 +582,8 @@ func (c *Client) StreamsOpen() int {
 func (c *Client) streamConn(need crypto.Caps) *clientStreams {
 	c.streamMu.Lock()
 	defer c.streamMu.Unlock()
-	// Check capabilities on the same session that determines stream reuse.
-	c.mu.Lock()
-	server, l := c.sessionOf, c.link
-	c.mu.Unlock()
-	if l == nil || !l.Has(need) {
+	server, l := c.streamSession(need)
+	if l == nil {
 		return nil
 	}
 	exact := l.Has(crypto.CapExactTally)
@@ -652,7 +656,7 @@ func (c *Client) maxStreamPacket() int {
 
 func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	c.mu.Lock()
-	if c.link == nil || !cs.compatible(c.sessionOf, c.link) {
+	if c.stopping || c.link == nil || !cs.compatible(c.sessionOf, c.link) {
 		c.mu.Unlock()
 		return ErrNoStreams
 	}
